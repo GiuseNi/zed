@@ -1,0 +1,35 @@
+# Build di Zed per Windows nel fork: parte a ogni push sul ramo comando-compresso.
+# (workflow_dispatch funziona solo con il file sul ramo predefinito, quindi si usa push.)
+name: build-windows-fork
+on:
+  push:
+    branches: [comando-compresso]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      # Il workspace sta su D: (poco spazio): il target va su C:.
+      CARGO_TARGET_DIR: C:\t
+      CARGO_INCREMENTAL: "0"
+      # Meno tempo e meno disco: niente LTO, niente simboli di debug.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain da rust-toolchain.toml
+        shell: pwsh
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Compila zed
+        shell: pwsh
+        run: cargo build --release --locked -p zed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zed-windows
+          path: C:\t\release\zed.exe
+          if-no-files-found: error

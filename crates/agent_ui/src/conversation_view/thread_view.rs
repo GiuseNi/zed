@@ -9689,6 +9689,8 @@ impl ThreadView {
         &self,
         group: SharedString,
         is_preview: bool,
+        collapsed: bool,
+        summary: Option<SharedString>,
         command: Entity<Markdown>,
         window: &Window,
         cx: &Context<Self>,
@@ -9736,6 +9738,23 @@ impl ThreadView {
                 wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
                 border: false,
             });
+        // Collapsed cards show the agent's one-line description of the command
+        // when it sent one, otherwise the command cut to a couple of lines.
+        // The full command is shown once the card is expanded.
+        let content = match (collapsed, summary) {
+            (true, Some(summary)) => div()
+                .min_w_0()
+                .overflow_hidden()
+                .child(Label::new(summary).size(LabelSize::Small).truncate())
+                .into_any_element(),
+            // shortcut: fixed height of ~2 lines, no ellipsis; tune on a real build.
+            (true, None) => div()
+                .max_h(px(44.))
+                .overflow_hidden()
+                .child(markdown_element)
+                .into_any_element(),
+            (false, _) => markdown_element.into_any_element(),
+        };
         let copy_button_id = SharedString::from(format!("{group}-copy-command"));
         let copy_button = CopyButton::new(copy_button_id, command_text)
             .tooltip_label("Copy Command")
@@ -9746,7 +9765,7 @@ impl ThreadView {
             .relative()
             .p_1p5()
             .when(is_preview, |this| this.pt_1().children(run_command_label))
-            .child(markdown_element)
+            .child(content)
             .child(div().absolute().top_1().right_1().child(copy_button))
     }
 
@@ -9813,18 +9832,31 @@ impl ThreadView {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "current directory".to_string());
 
-        let command_element = self.render_collapsible_command(
-            header_group.clone(),
-            false,
-            tool_call.label.clone(),
-            window,
-            cx,
-        );
-
         let is_expanded = self
             .entry_view_state
             .read(cx)
             .is_tool_call_expanded(&tool_call.id);
+
+        // Agents such as Claude Code send a short description of what the command
+        // does in the tool call input; use it as the collapsed summary.
+        let summary = tool_call
+            .raw_input
+            .as_ref()
+            .and_then(|input| input.get("description"))
+            .and_then(|description| description.as_str())
+            .map(str::trim)
+            .filter(|description| !description.is_empty())
+            .map(|description| SharedString::from(description.to_string()));
+
+        let command_element = self.render_collapsible_command(
+            header_group.clone(),
+            false,
+            !is_expanded,
+            summary,
+            tool_call.label.clone(),
+            window,
+            cx,
+        );
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
@@ -10443,6 +10475,8 @@ impl ThreadView {
                         self.render_collapsible_command(
                             card_header_id.clone(),
                             true,
+                            false,
+                            None,
                             tool_call.label.clone(),
                             window,
                             cx,
