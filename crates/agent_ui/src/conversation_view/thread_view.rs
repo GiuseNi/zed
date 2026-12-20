@@ -61,6 +61,13 @@ use super::subagent_card::{
 };
 use super::*;
 
+/// A run of consecutive completed terminal commands shown as one "Ran N commands" row.
+struct CommandGroup {
+    first_ix: usize,
+    first_id: acp_v2::ToolCallId,
+    count: usize,
+}
+
 /// How a parent's view names a subagent. An ACP parent's own title for the subagent
 /// describes it in that view, so it wins over the subagent's title for itself.
 pub(super) fn subagent_label(thread: &AcpThread) -> SharedString {
@@ -7835,6 +7842,81 @@ impl ThreadView {
         .flex_grow_1()
     }
 
+    /// Completed terminal commands that run back to back are folded into one
+    /// "Ran N commands" row. Returns the run containing `entry_ix`, if it has
+    /// at least two commands. Failed, rejected or still-running commands break
+    /// a run, so they always stay visible on their own.
+    fn command_group(&self, entry_ix: usize, cx: &App) -> Option<CommandGroup> {
+        let entries = self.thread.read(cx).entries();
+        let is_groupable = |ix: usize| match entries.get(ix) {
+            Some(AgentThreadEntry::ToolCall(call)) => {
+                !call.is_subagent()
+                    && call.terminals().next().is_some()
+                    && matches!(call.status(), ToolCallStatus::Completed)
+            }
+            _ => false,
+        };
+        if !is_groupable(entry_ix) {
+            return None;
+        }
+        let mut first_ix = entry_ix;
+        while first_ix > 0 && is_groupable(first_ix - 1) {
+            first_ix -= 1;
+        }
+        let mut last_ix = entry_ix;
+        while is_groupable(last_ix + 1) {
+            last_ix += 1;
+        }
+        let count = last_ix - first_ix + 1;
+        let Some(AgentThreadEntry::ToolCall(first)) = entries.get(first_ix) else {
+            return None;
+        };
+        (count >= 2).then(|| CommandGroup {
+            first_ix,
+            first_id: first.id.clone(),
+            count,
+        })
+    }
+
+    fn render_command_group_header(
+        &self,
+        group: &CommandGroup,
+        expanded: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let first_id = group.first_id.clone();
+        h_flex()
+            .id(SharedString::from(format!(
+                "command-group-{}",
+                group.first_id.0
+            )))
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .cursor_pointer()
+            .child(
+                Label::new(format!("Ran {} commands", group.count))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .size(IconSize::Small)
+                .color(Color::Muted),
+            )
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.entry_view_state.update(cx, |state, _cx| {
+                    state.toggle_command_group(&first_id);
+                });
+                cx.notify();
+            }))
+    }
+
     fn render_entry(
         &self,
         entry_ix: usize,
@@ -8114,6 +8196,30 @@ impl ThreadView {
                     }
                 }
 
+                let group = self.command_group(entry_ix, cx);
+                let group_expanded = group.as_ref().is_some_and(|group| {
+                    self.entry_view_state
+                        .read(cx)
+                        .is_command_group_expanded(&group.first_id)
+                });
+                let is_group_first = group
+                    .as_ref()
+                    .is_some_and(|group| group.first_ix == entry_ix);
+                if group.is_some() && !group_expanded && !is_group_first {
+                    return Empty.into_any();
+                }
+                let group_header = group
+                    .as_ref()
+                    .filter(|_| is_group_first)
+                    .map(|group| self.render_command_group_header(group, group_expanded, cx));
+
+                if group.is_some() && !group_expanded {
+                    // Collapsed group: only its header, in place of the first command.
+                    return group_header
+                        .map(|header| header.into_any_element())
+                        .unwrap_or_else(|| Empty.into_any());
+                }
+
                 let tool_call = self.render_any_tool_call(
                     self.thread.read(cx).session_id(),
                     entry_ix,
@@ -8124,7 +8230,7 @@ impl ThreadView {
                     cx,
                 );
 
-                if let Some(handle) = self
+                let card = if let Some(handle) = self
                     .entry_view_state
                     .read(cx)
                     .entry(entry_ix)
@@ -8133,6 +8239,11 @@ impl ThreadView {
                     tool_call.track_focus(&handle).into_any()
                 } else {
                     tool_call.into_any()
+                };
+
+                match group_header {
+                    Some(header) => v_flex().w_full().child(header).child(card).into_any(),
+                    None => card,
                 }
             }
             AgentThreadEntry::Elicitation(elicitation_id) => {
