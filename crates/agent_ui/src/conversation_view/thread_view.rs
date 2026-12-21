@@ -61,11 +61,74 @@ use super::subagent_card::{
 };
 use super::*;
 
-/// A run of consecutive completed terminal commands shown as one "Ran N commands" row.
+/// A run of consecutive completed commands, reads, searches and edits shown as one row.
 struct CommandGroup {
     first_ix: usize,
     first_id: acp_v2::ToolCallId,
-    count: usize,
+    counts: GroupedKindCounts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupedKind {
+    Command,
+    Read,
+    Search,
+    Edit,
+}
+
+impl GroupedKind {
+    fn of(call: &ToolCall) -> Option<Self> {
+        // Terminal output decides first: an agent may report a shell call with any kind.
+        if call.terminals().next().is_some() {
+            return Some(Self::Command);
+        }
+        match call.kind() {
+            acp_v2::ToolKind::Execute => Some(Self::Command),
+            acp_v2::ToolKind::Read => Some(Self::Read),
+            acp_v2::ToolKind::Search => Some(Self::Search),
+            acp_v2::ToolKind::Edit => Some(Self::Edit),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GroupedKindCounts {
+    commands: usize,
+    reads: usize,
+    searches: usize,
+    edits: usize,
+}
+
+impl GroupedKindCounts {
+    fn add(&mut self, kind: GroupedKind) {
+        match kind {
+            GroupedKind::Command => self.commands += 1,
+            GroupedKind::Read => self.reads += 1,
+            GroupedKind::Search => self.searches += 1,
+            GroupedKind::Edit => self.edits += 1,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.commands + self.reads + self.searches + self.edits
+    }
+
+    fn label(&self) -> String {
+        [
+            (self.commands, "comando", "comandi"),
+            (self.reads, "lettura", "letture"),
+            (self.searches, "ricerca", "ricerche"),
+            (self.edits, "modifica", "modifiche"),
+        ]
+        .into_iter()
+        .filter(|(count, _, _)| *count > 0)
+        .map(|(count, singular, plural)| {
+            format!("{count} {}", if count == 1 { singular } else { plural })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
 }
 
 /// How a parent's view names a subagent. An ACP parent's own title for the subagent
@@ -7842,20 +7905,21 @@ impl ThreadView {
         .flex_grow_1()
     }
 
-    /// Completed terminal commands that run back to back are folded into one
-    /// "Ran N commands" row. Returns the run containing `entry_ix`, if it has
-    /// at least two commands. Failed, rejected or still-running commands break
-    /// a run, so they always stay visible on their own.
+    /// Completed commands, reads, searches and edits that run back to back are
+    /// folded into one row. Returns the run containing `entry_ix`, if it has at
+    /// least two tool calls. Failed, rejected or still-running calls break a
+    /// run, so they always stay visible on their own.
     fn command_group(&self, entry_ix: usize, cx: &App) -> Option<CommandGroup> {
         let entries = self.thread.read(cx).entries();
-        let is_groupable = |ix: usize| match entries.get(ix) {
-            Some(AgentThreadEntry::ToolCall(call)) => {
-                !call.is_subagent()
-                    && call.terminals().next().is_some()
-                    && matches!(call.status(), ToolCallStatus::Completed)
+        let grouped_kind = |ix: usize| match entries.get(ix) {
+            Some(AgentThreadEntry::ToolCall(call))
+                if !call.is_subagent() && matches!(call.status(), ToolCallStatus::Completed) =>
+            {
+                GroupedKind::of(call)
             }
-            _ => false,
+            _ => None,
         };
+        let is_groupable = |ix: usize| grouped_kind(ix).is_some();
         if !is_groupable(entry_ix) {
             return None;
         }
@@ -7867,14 +7931,17 @@ impl ThreadView {
         while is_groupable(last_ix + 1) {
             last_ix += 1;
         }
-        let count = last_ix - first_ix + 1;
+        let mut counts = GroupedKindCounts::default();
+        for kind in (first_ix..=last_ix).filter_map(grouped_kind) {
+            counts.add(kind);
+        }
         let Some(AgentThreadEntry::ToolCall(first)) = entries.get(first_ix) else {
             return None;
         };
-        (count >= 2).then(|| CommandGroup {
+        (counts.total() >= 2).then(|| CommandGroup {
             first_ix,
             first_id: first.id.clone(),
-            count,
+            counts,
         })
     }
 
@@ -7896,7 +7963,7 @@ impl ThreadView {
             .gap_1()
             .cursor_pointer()
             .child(
-                Label::new(format!("Eseguito {} comandi", group.count))
+                Label::new(group.counts.label())
                     .size(LabelSize::Small)
                     .color(Color::Muted),
             )
@@ -15333,6 +15400,26 @@ mod tests {
     use util::path;
     use util::paths::PathStyle;
     use workspace::MultiWorkspace;
+
+    #[test]
+    fn grouped_kind_counts_label_lists_each_kind_with_its_count() {
+        let mut counts = GroupedKindCounts::default();
+        for kind in [
+            GroupedKind::Edit,
+            GroupedKind::Read,
+            GroupedKind::Command,
+            GroupedKind::Read,
+            GroupedKind::Edit,
+        ] {
+            counts.add(kind);
+        }
+        assert_eq!(counts.total(), 5);
+        assert_eq!(counts.label(), "1 comando, 2 letture, 2 modifiche");
+
+        let mut searches = GroupedKindCounts::default();
+        searches.add(GroupedKind::Search);
+        assert_eq!(searches.label(), "1 ricerca");
+    }
 
     #[test]
     fn submission_preview_and_copy_separate_attachments_but_not_adjacent_text() {

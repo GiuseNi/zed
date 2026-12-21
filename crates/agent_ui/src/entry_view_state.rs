@@ -100,7 +100,10 @@ impl EntryViewState {
         self.expanded_tool_calls.contains(tool_call_id)
     }
 
-    pub(crate) fn is_command_group_expanded(&self, first_tool_call_id: &acp_v2::ToolCallId) -> bool {
+    pub(crate) fn is_command_group_expanded(
+        &self,
+        first_tool_call_id: &acp_v2::ToolCallId,
+    ) -> bool {
         self.expanded_command_groups.contains(first_tool_call_id)
     }
 
