@@ -7896,7 +7896,7 @@ impl ThreadView {
             .gap_1()
             .cursor_pointer()
             .child(
-                Label::new(format!("Ran {} commands", group.count))
+                Label::new(format!("Eseguito {} comandi", group.count))
                     .size(LabelSize::Small)
                     .color(Color::Muted),
             )
