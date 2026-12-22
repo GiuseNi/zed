@@ -22,8 +22,8 @@ use workspace::Workspace;
 use workspace::notifications::simple_message_notification::MessageNotification;
 use workspace::notifications::{NotificationId, show_app_notification};
 
-use crate::conversation_view::GroupedKind;
-use crate::{AgentPanel, ThreadView};
+use crate::AgentPanel;
+use crate::conversation_view::{GroupedKind, ThreadView};
 
 actions!(
     remote_control,
