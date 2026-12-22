@@ -61,7 +61,7 @@ use super::subagent_card::{
 };
 use super::*;
 
-/// A run of consecutive completed commands, reads, searches and edits shown as one row.
+/// A run of consecutive finished tool calls shown as one row.
 struct CommandGroup {
     first_ix: usize,
     first_id: acp_v2::ToolCallId,
@@ -69,65 +69,116 @@ struct CommandGroup {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GroupedKind {
+pub(crate) enum GroupedKind {
     Command,
     Read,
     Search,
     Edit,
+    Other,
 }
 
 impl GroupedKind {
-    fn of(call: &ToolCall) -> Option<Self> {
+    const ALL: [Self; 5] = [
+        Self::Command,
+        Self::Read,
+        Self::Search,
+        Self::Edit,
+        Self::Other,
+    ];
+
+    pub(crate) fn of(call: &ToolCall) -> Self {
         // Terminal output decides first: an agent may report a shell call with any kind.
         if call.terminals().next().is_some() {
-            return Some(Self::Command);
+            return Self::Command;
         }
         match call.kind() {
-            acp_v2::ToolKind::Execute => Some(Self::Command),
-            acp_v2::ToolKind::Read => Some(Self::Read),
-            acp_v2::ToolKind::Search => Some(Self::Search),
-            acp_v2::ToolKind::Edit => Some(Self::Edit),
-            _ => None,
+            acp_v2::ToolKind::Execute => Self::Command,
+            acp_v2::ToolKind::Read => Self::Read,
+            acp_v2::ToolKind::Search => Self::Search,
+            acp_v2::ToolKind::Edit | acp_v2::ToolKind::Delete | acp_v2::ToolKind::Move => {
+                Self::Edit
+            }
+            _ => Self::Other,
         }
     }
+
+    /// Singular and plural noun, then singular and plural of "failed" agreeing with it.
+    fn words(self) -> [&'static str; 4] {
+        match self {
+            Self::Command => ["comando", "comandi", "non riuscito", "non riusciti"],
+            Self::Read => ["lettura", "letture", "non riuscita", "non riuscite"],
+            Self::Search => ["ricerca", "ricerche", "non riuscita", "non riuscite"],
+            Self::Edit => ["modifica", "modifiche", "non riuscita", "non riuscite"],
+            Self::Other => [
+                "altra azione",
+                "altre azioni",
+                "non riuscita",
+                "non riuscite",
+            ],
+        }
+    }
+}
+
+/// One kind in a group's label, e.g. "2 comandi" with "1 non riuscito".
+#[derive(Debug, PartialEq, Eq)]
+struct GroupLabelPart {
+    text: String,
+    failed: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct GroupedKindCounts {
-    commands: usize,
-    reads: usize,
-    searches: usize,
-    edits: usize,
+    finished: [usize; GroupedKind::ALL.len()],
+    failed: [usize; GroupedKind::ALL.len()],
 }
 
 impl GroupedKindCounts {
-    fn add(&mut self, kind: GroupedKind) {
-        match kind {
-            GroupedKind::Command => self.commands += 1,
-            GroupedKind::Read => self.reads += 1,
-            GroupedKind::Search => self.searches += 1,
-            GroupedKind::Edit => self.edits += 1,
+    fn add(&mut self, kind: GroupedKind, failed: bool) {
+        self.finished[kind as usize] += 1;
+        if failed {
+            self.failed[kind as usize] += 1;
         }
     }
 
     fn total(&self) -> usize {
-        self.commands + self.reads + self.searches + self.edits
+        self.finished.iter().sum()
     }
 
+    fn label_parts(&self) -> Vec<GroupLabelPart> {
+        GroupedKind::ALL
+            .into_iter()
+            .filter(|kind| self.finished[*kind as usize] > 0)
+            .map(|kind| {
+                let [singular, plural, failed_singular, failed_plural] = kind.words();
+                let count = self.finished[kind as usize];
+                let failed = self.failed[kind as usize];
+                GroupLabelPart {
+                    text: format!("{count} {}", if count == 1 { singular } else { plural }),
+                    failed: (failed > 0).then(|| {
+                        format!(
+                            "{failed} {}",
+                            if failed == 1 {
+                                failed_singular
+                            } else {
+                                failed_plural
+                            }
+                        )
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
     fn label(&self) -> String {
-        [
-            (self.commands, "comando", "comandi"),
-            (self.reads, "lettura", "letture"),
-            (self.searches, "ricerca", "ricerche"),
-            (self.edits, "modifica", "modifiche"),
-        ]
-        .into_iter()
-        .filter(|(count, _, _)| *count > 0)
-        .map(|(count, singular, plural)| {
-            format!("{count} {}", if count == 1 { singular } else { plural })
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+        self.label_parts()
+            .into_iter()
+            .map(|part| match part.failed {
+                Some(failed) => format!("{} ({failed})", part.text),
+                None => part.text,
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -7905,18 +7956,19 @@ impl ThreadView {
         .flex_grow_1()
     }
 
-    /// Completed commands, reads, searches and edits that run back to back are
-    /// folded into one row. Returns the run containing `entry_ix`, if it has at
-    /// least two tool calls. Failed, rejected or still-running calls break a
-    /// run, so they always stay visible on their own.
+    /// Finished tool calls that run back to back are folded into one row.
+    /// Returns the run containing `entry_ix`, if it has at least two tool calls.
+    /// Failed calls join the run and are counted apart in its label. Calls that
+    /// are running, waiting for permission, rejected or canceled, and subagents,
+    /// break a run, so they always stay visible on their own.
     fn command_group(&self, entry_ix: usize, cx: &App) -> Option<CommandGroup> {
         let entries = self.thread.read(cx).entries();
         let grouped_kind = |ix: usize| match entries.get(ix) {
-            Some(AgentThreadEntry::ToolCall(call))
-                if !call.is_subagent() && matches!(call.status(), ToolCallStatus::Completed) =>
-            {
-                GroupedKind::of(call)
-            }
+            Some(AgentThreadEntry::ToolCall(call)) if !call.is_subagent() => match call.status() {
+                ToolCallStatus::Completed => Some((GroupedKind::of(call), false)),
+                ToolCallStatus::Failed => Some((GroupedKind::of(call), true)),
+                _ => None,
+            },
             _ => None,
         };
         let is_groupable = |ix: usize| grouped_kind(ix).is_some();
@@ -7932,8 +7984,8 @@ impl ThreadView {
             last_ix += 1;
         }
         let mut counts = GroupedKindCounts::default();
-        for kind in (first_ix..=last_ix).filter_map(grouped_kind) {
-            counts.add(kind);
+        for (kind, failed) in (first_ix..=last_ix).filter_map(grouped_kind) {
+            counts.add(kind, failed);
         }
         let Some(AgentThreadEntry::ToolCall(first)) = entries.get(first_ix) else {
             return None;
@@ -7963,9 +8015,20 @@ impl ThreadView {
             .gap_1()
             .cursor_pointer()
             .child(
-                Label::new(group.counts.label())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
+                h_flex().children(group.counts.label_parts().into_iter().enumerate().flat_map(
+                    |(part_ix, part)| {
+                        let separator = if part_ix == 0 { "" } else { ", " };
+                        let text = Label::new(format!("{separator}{}", part.text))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted);
+                        let failed = part.failed.map(|failed| {
+                            Label::new(format!(" ({failed})"))
+                                .size(LabelSize::Small)
+                                .color(Color::Error)
+                        });
+                        std::iter::once(text).chain(failed)
+                    },
+                )),
             )
             .child(
                 Icon::new(if expanded {
@@ -15411,14 +15474,29 @@ mod tests {
             GroupedKind::Read,
             GroupedKind::Edit,
         ] {
-            counts.add(kind);
+            counts.add(kind, false);
         }
         assert_eq!(counts.total(), 5);
         assert_eq!(counts.label(), "1 comando, 2 letture, 2 modifiche");
 
         let mut searches = GroupedKindCounts::default();
-        searches.add(GroupedKind::Search);
+        searches.add(GroupedKind::Search, false);
         assert_eq!(searches.label(), "1 ricerca");
+    }
+
+    #[test]
+    fn grouped_kind_counts_label_shows_failed_calls_and_other_tools() {
+        let mut counts = GroupedKindCounts::default();
+        counts.add(GroupedKind::Command, true);
+        counts.add(GroupedKind::Command, false);
+        counts.add(GroupedKind::Other, false);
+        counts.add(GroupedKind::Edit, true);
+        counts.add(GroupedKind::Edit, true);
+        assert_eq!(counts.total(), 5);
+        assert_eq!(
+            counts.label(),
+            "2 comandi (1 non riuscito), 2 modifiche (2 non riuscite), 1 altra azione"
+        );
     }
 
     #[test]
