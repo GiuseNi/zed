@@ -1,0 +1,26 @@
+[package]
+name = "remote_control"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+description = "Local web server that lets a phone follow and steer Zed's agent panel"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/remote_control.rs"
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+futures.workspace = true
+log.workspace = true
+rand.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tiny_http.workspace = true
+urlencoding.workspace = true

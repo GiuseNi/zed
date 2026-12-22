@@ -1,0 +1,680 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Zed">
+<meta name="theme-color" content="#1b1c1f">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<title>Zed Remote</title>
+<style>
+  :root {
+    --background: #1b1c1f;
+    --surface: #26282c;
+    --surface-strong: #31343a;
+    --border: #3a3d44;
+    --text: #e6e6e6;
+    --muted: #9a9ea6;
+    --accent: #6ea8ff;
+    --success: #7fcf8a;
+    --danger: #f07a7a;
+    --warning: #e8c26a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--background);
+    color: var(--text);
+    font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    -webkit-text-size-adjust: 100%;
+  }
+  button, input, textarea { font: inherit; color: inherit; }
+  button {
+    border: 1px solid var(--border);
+    background: var(--surface-strong);
+    border-radius: 10px;
+    padding: 10px 14px;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.5; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #0d1626; font-weight: 600; }
+  button.danger { background: transparent; border-color: var(--danger); color: var(--danger); }
+  button.success { background: var(--success); border-color: var(--success); color: #10210f; font-weight: 600; }
+  input, textarea {
+    width: 100%;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: calc(env(safe-area-inset-top) + 10px) 14px 10px;
+    background: var(--background);
+    border-bottom: 1px solid var(--border);
+  }
+  header h1 { flex: 1; margin: 0; font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header .back { padding: 6px 10px; }
+  main { padding: 12px 14px calc(env(safe-area-inset-bottom) + 12px); }
+  .hidden { display: none !important; }
+  .banner {
+    margin: 10px 14px 0;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: #3a2b1a;
+    color: var(--warning);
+    font-size: 14px;
+  }
+  .card {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px;
+    margin-bottom: 10px;
+  }
+  .card .title { font-weight: 600; }
+  .card .meta { color: var(--muted); font-size: 14px; margin-top: 2px; }
+  .project { color: var(--muted); font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; margin: 16px 2px 8px; }
+  .status { font-size: 13px; padding: 1px 8px; border-radius: 999px; background: var(--surface-strong); color: var(--muted); }
+  .status.working { color: var(--accent); }
+  .status.waiting_for_permission { color: var(--warning); }
+  .status.error { color: var(--danger); }
+  .empty { color: var(--muted); text-align: center; margin-top: 40px; }
+  #pair-view main { max-width: 420px; margin: 0 auto; }
+  #pair-view label { display: block; margin: 14px 0 6px; color: var(--muted); font-size: 14px; }
+  #pair-view .hint { color: var(--muted); font-size: 14px; }
+  #pair-code { font-size: 28px; letter-spacing: 0.3em; text-align: center; }
+  #pair-error { color: var(--danger); min-height: 1.4em; margin-top: 10px; }
+  #conversation-view { display: flex; flex-direction: column; min-height: 100%; }
+  #entries { flex: 1; padding: 12px 14px; }
+  .entry { margin-bottom: 10px; white-space: pre-wrap; word-wrap: break-word; overflow-wrap: anywhere; }
+  .entry.user { background: var(--surface-strong); border-radius: 12px; padding: 10px 12px; margin-left: 24px; }
+  .entry.assistant { padding: 2px 2px; }
+  .entry.thought { color: var(--muted); font-style: italic; }
+  .tool { color: var(--muted); font-size: 14px; display: flex; gap: 8px; align-items: baseline; }
+  .tool .tool-status { flex: none; font-size: 12px; }
+  .tool .tool-status.failed, .tool .tool-status.rejected { color: var(--danger); }
+  .tool .tool-status.running, .tool .tool-status.pending { color: var(--accent); }
+  .tool .tool-status.waiting_for_permission { color: var(--warning); }
+  .tool .tool-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .group { color: var(--muted); font-size: 14px; background: none; border: none; padding: 2px 0; text-align: left; }
+  .group-items { margin: 4px 0 0 12px; }
+  #load-older { width: 100%; margin-bottom: 12px; }
+  #permission {
+    margin: 0 14px 10px;
+    padding: 12px;
+    border-radius: 12px;
+    border: 1px solid var(--warning);
+    background: #2e2716;
+  }
+  #permission .question { margin-bottom: 10px; }
+  #permission .buttons { display: flex; gap: 10px; }
+  #permission .buttons button { flex: 1; }
+  #permission .blocked { color: var(--warning); font-size: 14px; margin-top: 8px; }
+  footer {
+    position: sticky;
+    bottom: 0;
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+    padding: 10px 14px calc(env(safe-area-inset-bottom) + 10px);
+    background: var(--background);
+    border-top: 1px solid var(--border);
+  }
+  footer textarea { resize: none; max-height: 40vh; }
+  #composer-error { color: var(--danger); font-size: 14px; padding: 0 14px; }
+</style>
+</head>
+<body>
+
+<section id="pair-view" class="hidden">
+  <header><h1>Abbina a Zed</h1></header>
+  <main>
+    <p class="hint">In Zed apri la palette dei comandi ed esegui <b>remote control: pair device</b>. Inserisci qui il codice di 6 cifre che compare.</p>
+    <label for="pair-code">Codice</label>
+    <input id="pair-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
+    <label for="pair-name">Nome del dispositivo</label>
+    <input id="pair-name" value="iPhone" maxlength="40">
+    <div id="pair-error"></div>
+    <p><button id="pair-button" class="primary">Abbina</button></p>
+  </main>
+</section>
+
+<section id="list-view" class="hidden">
+  <header><h1>Conversazioni</h1></header>
+  <div id="list-banner" class="banner hidden"></div>
+  <main id="list"></main>
+</section>
+
+<section id="conversation-view" class="hidden">
+  <header>
+    <button class="back" id="back-button">‹</button>
+    <h1 id="conversation-title"></h1>
+    <span id="conversation-status" class="status"></span>
+  </header>
+  <div id="conversation-banner" class="banner hidden"></div>
+  <div id="entries">
+    <button id="load-older" class="hidden">Carica messaggi precedenti</button>
+    <div id="entry-list"></div>
+  </div>
+  <div id="permission" class="hidden">
+    <div class="question" id="permission-question"></div>
+    <div class="buttons">
+      <button class="danger" id="reject-button">Rifiuta</button>
+      <button class="success" id="allow-button">Consenti</button>
+    </div>
+    <div class="blocked hidden" id="permission-blocked">Questa richiesta contiene caratteri sospetti: approvala dal PC.</div>
+  </div>
+  <div id="composer-error"></div>
+  <footer>
+    <textarea id="composer" rows="1" placeholder="Scrivi all'agente…"></textarea>
+    <button id="stop-button" class="danger hidden">Stop</button>
+    <button id="send-button" class="primary">Invia</button>
+  </footer>
+</section>
+
+<script>
+"use strict";
+
+const TOKEN_KEY = "zedRemoteToken";
+const STATUS_LABELS = {
+  idle: "In attesa",
+  working: "Al lavoro",
+  waiting_for_permission: "Chiede un permesso",
+  error: "Errore",
+};
+const TOOL_STATUS_LABELS = {
+  pending: "in coda",
+  running: "in corso",
+  waiting_for_permission: "attende",
+  completed: "fatto",
+  failed: "fallito",
+  rejected: "rifiutato",
+  canceled: "annullato",
+};
+// Same words and order as the desktop group label (GroupedKind::words in thread_view.rs).
+const GROUP_WORDS = [
+  ["command", "comando", "comandi", "non riuscito", "non riusciti"],
+  ["read", "lettura", "letture", "non riuscita", "non riuscite"],
+  ["search", "ricerca", "ricerche", "non riuscita", "non riuscite"],
+  ["edit", "modifica", "modifiche", "non riuscita", "non riuscite"],
+  ["other", "altra azione", "altre azioni", "non riuscita", "non riuscite"],
+];
+
+const elements = (id) => document.getElementById(id);
+
+const state = {
+  token: localStorage.getItem(TOKEN_KEY) || "",
+  listVersion: 0,
+  conversations: [],
+  conversationId: null,
+  conversationVersion: 0,
+  entries: new Map(),
+  total: 0,
+  summary: null,
+  expandedGroups: new Set(),
+  loopGeneration: 0,
+};
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request(method, path, body, signal) {
+  const options = { method, headers: {}, signal, cache: "no-store" };
+  if (state.token) options.headers["Authorization"] = "Bearer " + state.token;
+  if (body !== undefined) {
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  if (response.status === 204) return null;
+  let data = null;
+  try { data = await response.json(); } catch (_) { data = null; }
+  if (!response.ok) {
+    const message = (data && data.error) || "Errore " + response.status;
+    if (response.status === 401) forgetToken();
+    throw new HttpError(response.status, message);
+  }
+  return data;
+}
+
+function forgetToken() {
+  state.token = "";
+  localStorage.removeItem(TOKEN_KEY);
+  route();
+}
+
+function newRequestId() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return Date.now().toString(36) + Math.random().toString(36).slice(2);
+}
+
+function sleep(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function show(viewId) {
+  for (const id of ["pair-view", "list-view", "conversation-view"]) {
+    elements(id).classList.toggle("hidden", id !== viewId);
+  }
+}
+
+function setBanner(id, message) {
+  const banner = elements(id);
+  banner.textContent = message || "";
+  banner.classList.toggle("hidden", !message);
+}
+
+// One polling loop runs at a time. A new route or a hidden page bumps the generation, which
+// makes the old loop exit after its current request.
+async function pollLoop(generation, poll, bannerId) {
+  let failures = 0;
+  while (generation === state.loopGeneration) {
+    try {
+      await poll();
+      failures = 0;
+      setBanner(bannerId, "");
+    } catch (error) {
+      if (generation !== state.loopGeneration) return;
+      if (error instanceof HttpError && error.status === 401) return;
+      if (error instanceof HttpError && error.status === 404) {
+        location.hash = "";
+        return;
+      }
+      failures += 1;
+      setBanner(bannerId, "Zed non raggiungibile, riprovo…");
+      await sleep(Math.min(30000, 1000 * 2 ** Math.min(failures, 5)));
+    }
+  }
+}
+
+function startLoop() {
+  state.loopGeneration += 1;
+  const generation = state.loopGeneration;
+  if (document.hidden || !state.token) return;
+  if (state.conversationId === null) {
+    pollLoop(generation, pollList, "list-banner");
+  } else {
+    pollLoop(generation, pollConversation, "conversation-banner");
+  }
+}
+
+// ---- Pairing ----
+
+async function pair() {
+  const code = elements("pair-code").value.trim();
+  const deviceName = elements("pair-name").value.trim();
+  elements("pair-error").textContent = "";
+  if (!/^\d{6}$/.test(code)) {
+    elements("pair-error").textContent = "Il codice ha 6 cifre.";
+    return;
+  }
+  elements("pair-button").disabled = true;
+  try {
+    const data = await request("POST", "/api/pair", { code, device_name: deviceName });
+    state.token = data.token;
+    localStorage.setItem(TOKEN_KEY, data.token);
+    elements("pair-code").value = "";
+    route();
+  } catch (error) {
+    elements("pair-error").textContent = error.message || "Abbinamento non riuscito.";
+  } finally {
+    elements("pair-button").disabled = false;
+  }
+}
+
+// ---- Conversation list ----
+
+async function pollList() {
+  const data = await request("GET", "/api/conversations?since=" + state.listVersion);
+  if (data) {
+    state.listVersion = data.version;
+    state.conversations = data.conversations;
+    renderList();
+  }
+}
+
+function renderList() {
+  const list = elements("list");
+  const fragment = document.createDocumentFragment();
+  if (state.conversations.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "Nessuna conversazione aperta nel pannello agente di Zed.";
+    fragment.appendChild(empty);
+  }
+  let lastProject = null;
+  for (const conversation of state.conversations) {
+    if (conversation.project !== lastProject) {
+      lastProject = conversation.project;
+      const heading = document.createElement("div");
+      heading.className = "project";
+      heading.textContent = conversation.project;
+      fragment.appendChild(heading);
+    }
+    const card = document.createElement("button");
+    card.className = "card";
+    const title = document.createElement("div");
+    title.className = "title";
+    title.textContent = conversation.title;
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.appendChild(statusBadge(conversation.status));
+    card.append(title, meta);
+    card.addEventListener("click", () => {
+      location.hash = "#/c/" + encodeURIComponent(conversation.id);
+    });
+    fragment.appendChild(card);
+  }
+  list.replaceChildren(fragment);
+}
+
+function statusBadge(status) {
+  const badge = document.createElement("span");
+  badge.className = "status " + status;
+  badge.textContent = STATUS_LABELS[status] || status;
+  return badge;
+}
+
+// ---- Conversation ----
+
+function conversationPath() {
+  return "/api/conversations/" + encodeURIComponent(state.conversationId);
+}
+
+function applyConversation(data) {
+  if (data.full) state.entries = new Map();
+  for (const item of data.entries) state.entries.set(item.index, item.entry);
+  for (const index of [...state.entries.keys()]) {
+    if (index >= data.total) state.entries.delete(index);
+  }
+  state.total = data.total;
+  state.summary = data.summary;
+}
+
+async function pollConversation() {
+  const id = state.conversationId;
+  const data = await request("GET", conversationPath() + "?since=" + state.conversationVersion);
+  if (!data || id !== state.conversationId) return;
+  const stickToBottom = isNearBottom();
+  state.conversationVersion = data.version;
+  applyConversation(data);
+  renderConversation();
+  if (stickToBottom) scrollToBottom();
+}
+
+async function loadOlder() {
+  const lowest = Math.min(...state.entries.keys());
+  if (!Number.isFinite(lowest) || lowest <= 0) return;
+  const button = elements("load-older");
+  button.disabled = true;
+  try {
+    const before = document.documentElement.scrollHeight;
+    const data = await request("GET", conversationPath() + "?before=" + lowest);
+    for (const item of data.entries) state.entries.set(item.index, item.entry);
+    renderConversation();
+    window.scrollBy(0, document.documentElement.scrollHeight - before);
+  } catch (error) {
+    elements("composer-error").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function isNearBottom() {
+  return window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 80;
+}
+
+function scrollToBottom() {
+  window.scrollTo(0, document.documentElement.scrollHeight);
+}
+
+function groupLabel(run) {
+  const counts = {};
+  const failures = {};
+  for (const entry of run) {
+    const group = entry.tool.group;
+    counts[group] = (counts[group] || 0) + 1;
+    if (entry.tool.status === "failed") failures[group] = (failures[group] || 0) + 1;
+  }
+  return GROUP_WORDS
+    .filter(([key]) => counts[key])
+    .map(([key, singular, plural, failedSingular, failedPlural]) => {
+      const text = counts[key] + " " + (counts[key] === 1 ? singular : plural);
+      const failed = failures[key];
+      if (!failed) return text;
+      return text + " (" + failed + " " + (failed === 1 ? failedSingular : failedPlural) + ")";
+    })
+    .join(", ");
+}
+
+// Like the desktop: finished calls (completed or failed) of the main agent join a group.
+function isGroupable(entry) {
+  return Boolean(
+    entry && entry.kind === "tool" && entry.tool && entry.tool.group &&
+    (entry.tool.status === "completed" || entry.tool.status === "failed")
+  );
+}
+
+function toolRow(entry) {
+  const row = document.createElement("div");
+  row.className = "entry tool";
+  const status = document.createElement("span");
+  const toolStatus = entry.tool ? entry.tool.status : "pending";
+  status.className = "tool-status " + toolStatus;
+  status.textContent = TOOL_STATUS_LABELS[toolStatus] || toolStatus;
+  const title = document.createElement("span");
+  title.className = "tool-title";
+  title.textContent = entry.text || "Strumento";
+  row.append(status, title);
+  return row;
+}
+
+function entryElement(entry) {
+  if (entry.kind === "tool") return toolRow(entry);
+  const element = document.createElement("div");
+  element.className = "entry " + entry.kind + (entry.thought ? " thought" : "");
+  element.textContent = entry.thought && !entry.text ? "Ragionamento…" : entry.text;
+  return element;
+}
+
+function renderConversation() {
+  const summary = state.summary;
+  if (!summary) return;
+  elements("conversation-title").textContent = summary.title;
+  const status = elements("conversation-status");
+  status.className = "status " + summary.status;
+  status.textContent = STATUS_LABELS[summary.status] || summary.status;
+
+  const indices = [...state.entries.keys()].sort((a, b) => a - b);
+  elements("load-older").classList.toggle("hidden", indices.length === 0 || indices[0] === 0);
+
+  const fragment = document.createDocumentFragment();
+  let position = 0;
+  while (position < indices.length) {
+    const index = indices[position];
+    const entry = state.entries.get(index);
+    if (entry.kind === "other" && !entry.text) {
+      position += 1;
+      continue;
+    }
+    if (isGroupable(entry)) {
+      const run = [];
+      let end = position;
+      while (end < indices.length && indices[end] === index + run.length && isGroupable(state.entries.get(indices[end]))) {
+        run.push(state.entries.get(indices[end]));
+        end += 1;
+      }
+      if (run.length >= 2) {
+        fragment.appendChild(groupElement(index, run));
+        position = end;
+        continue;
+      }
+    }
+    fragment.appendChild(entryElement(entry));
+    position += 1;
+  }
+  elements("entry-list").replaceChildren(fragment);
+  renderPermission(summary.permission);
+  const working = summary.status === "working" || summary.status === "waiting_for_permission";
+  elements("stop-button").classList.toggle("hidden", !working);
+}
+
+function groupElement(firstIndex, run) {
+  const container = document.createElement("div");
+  container.className = "entry";
+  const expanded = state.expandedGroups.has(firstIndex);
+  const header = document.createElement("button");
+  header.className = "group";
+  header.textContent = groupLabel(run) + (expanded ? " ▴" : " ▾");
+  header.addEventListener("click", () => {
+    if (state.expandedGroups.has(firstIndex)) state.expandedGroups.delete(firstIndex);
+    else state.expandedGroups.add(firstIndex);
+    renderConversation();
+  });
+  container.appendChild(header);
+  if (expanded) {
+    const items = document.createElement("div");
+    items.className = "group-items";
+    for (const entry of run) items.appendChild(toolRow(entry));
+    container.appendChild(items);
+  }
+  return container;
+}
+
+function renderPermission(permission) {
+  const panel = elements("permission");
+  panel.classList.toggle("hidden", !permission);
+  if (!permission) return;
+  elements("permission-question").textContent = "Permesso richiesto: " + permission.title;
+  elements("allow-button").disabled = permission.allow_blocked;
+  elements("permission-blocked").classList.toggle("hidden", !permission.allow_blocked);
+}
+
+async function resolvePermission(allow) {
+  const permission = state.summary && state.summary.permission;
+  if (!permission) return;
+  elements("allow-button").disabled = true;
+  elements("reject-button").disabled = true;
+  elements("composer-error").textContent = "";
+  try {
+    await request("POST", conversationPath() + "/permission", { request_id: permission.request_id, allow });
+  } catch (error) {
+    elements("composer-error").textContent = error.message;
+  } finally {
+    elements("reject-button").disabled = false;
+    renderPermission(state.summary && state.summary.permission);
+  }
+}
+
+async function sendMessage() {
+  const composer = elements("composer");
+  const text = composer.value.trim();
+  if (!text) return;
+  const button = elements("send-button");
+  button.disabled = true;
+  elements("composer-error").textContent = "";
+  const requestId = newRequestId();
+  // A flaky network may drop the reply after Zed got the message; retrying with the same id
+  // lets Zed ignore the duplicate.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await request("POST", conversationPath() + "/message", { request_id: requestId, text });
+      composer.value = "";
+      resizeComposer();
+      button.disabled = false;
+      return;
+    } catch (error) {
+      if (error instanceof HttpError && error.status !== 503) {
+        elements("composer-error").textContent = error.message;
+        break;
+      }
+      if (attempt === 2) elements("composer-error").textContent = error.message || "Invio non riuscito.";
+      else await sleep(1500);
+    }
+  }
+  button.disabled = false;
+}
+
+async function stop() {
+  elements("composer-error").textContent = "";
+  try {
+    await request("POST", conversationPath() + "/stop", {});
+  } catch (error) {
+    elements("composer-error").textContent = error.message;
+  }
+}
+
+function resizeComposer() {
+  const composer = elements("composer");
+  composer.style.height = "auto";
+  composer.style.height = composer.scrollHeight + "px";
+}
+
+// ---- Routing ----
+
+function route() {
+  if (!state.token) {
+    state.conversationId = null;
+    state.loopGeneration += 1;
+    show("pair-view");
+    return;
+  }
+  const match = location.hash.match(/^#\/c\/(.+)$/);
+  const conversationId = match ? decodeURIComponent(match[1]) : null;
+  if (conversationId !== state.conversationId) {
+    state.conversationId = conversationId;
+    state.conversationVersion = 0;
+    state.entries = new Map();
+    state.total = 0;
+    state.summary = null;
+    state.expandedGroups = new Set();
+    elements("entry-list").replaceChildren();
+    elements("composer-error").textContent = "";
+    elements("permission").classList.add("hidden");
+    elements("conversation-title").textContent = "";
+  }
+  if (conversationId === null) {
+    show("list-view");
+    renderList();
+  } else {
+    show("conversation-view");
+  }
+  startLoop();
+}
+
+elements("pair-button").addEventListener("click", pair);
+elements("pair-code").addEventListener("keydown", (event) => { if (event.key === "Enter") pair(); });
+elements("back-button").addEventListener("click", () => { location.hash = ""; });
+elements("load-older").addEventListener("click", loadOlder);
+elements("allow-button").addEventListener("click", () => resolvePermission(true));
+elements("reject-button").addEventListener("click", () => resolvePermission(false));
+elements("send-button").addEventListener("click", sendMessage);
+elements("stop-button").addEventListener("click", stop);
+elements("composer").addEventListener("input", resizeComposer);
+window.addEventListener("hashchange", route);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) state.loopGeneration += 1;
+  else startLoop();
+});
+
+route();
+</script>
+</body>
+</html>

@@ -4181,6 +4181,91 @@ impl ThreadView {
         Some(())
     }
 
+    /// The permission request the remote control may show for this conversation: its id, the
+    /// tool call it is about (if any), and whether "allow" is blocked the same way the
+    /// desktop buttons are.
+    pub(crate) fn remote_pending_permission(
+        &self,
+        cx: &App,
+    ) -> Option<(PermissionRequestId, Option<acp_v2::ToolCallId>, bool)> {
+        let session_id = self.thread.read(cx).session_id().clone();
+        let (_, request) = self
+            .conversation
+            .read(cx)
+            .pending_permission_request(&session_id, cx)?;
+        let tool_call_id = request.legacy_tool_call_id().cloned();
+        let allow_blocked = tool_call_id.as_ref().is_some_and(|tool_call_id| {
+            self.thread.read(cx).entries().iter().any(|entry| {
+                matches!(
+                    entry,
+                    AgentThreadEntry::ToolCall(call)
+                        if &call.id == tool_call_id && self.sandbox_confusables_block_allow(call, cx)
+                )
+            })
+        });
+        Some((request.id, tool_call_id, allow_blocked))
+    }
+
+    pub(crate) fn remote_resolve_permission(
+        &mut self,
+        request_id: PermissionRequestId,
+        allow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let session_id = self.thread.read(cx).session_id().clone();
+        let Some((request_session_id, pending_id)) = self
+            .conversation
+            .read(cx)
+            .pending_permission_request(&session_id, cx)
+            .map(|(request_session_id, request)| (request_session_id, request.id))
+        else {
+            return Err("La richiesta è già stata gestita.".to_string());
+        };
+        if pending_id != request_id {
+            return Err("La richiesta è già stata gestita.".to_string());
+        }
+        let allow_blocked = self
+            .remote_pending_permission(cx)
+            .is_some_and(|(_, _, allow_blocked)| allow_blocked);
+        if allow && allow_blocked {
+            return Err("Approva dal PC: la richiesta contiene caratteri sospetti.".to_string());
+        }
+        self.authorize_with_granularity(request_session_id, request_id, allow, window, cx)
+            .ok_or_else(|| "Zed non ha accettato la risposta.".to_string())
+    }
+
+    /// Sends a message typed on the phone. It never touches the desktop draft: while the agent
+    /// works the message is queued, as the desktop does for a message sent mid-turn.
+    pub(crate) fn remote_send_message(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.is_loading_contents {
+            return Err("Zed sta ancora inviando il messaggio precedente, riprova.".to_string());
+        }
+        let content: Vec<acp_v2::ContentBlock> = vec![text.as_str().into()];
+        cx.emit(AcpThreadViewEvent::Interacted);
+        if self.thread.read(cx).status() == ThreadStatus::Generating {
+            self.add_to_queue(content, Vec::new(), window, cx);
+            return Ok(());
+        }
+        self.thread_error.take();
+        self.thread_feedback.clear();
+        self.message_queue.resume();
+        if self.should_be_following {
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    workspace.follow(CollaboratorId::Agent, window, cx);
+                })
+                .ok();
+        }
+        self.send_content(Task::ready(Ok(Some((content, Vec::new())))), false, window, cx);
+        Ok(())
+    }
+
     // edits
 
     pub fn keep_all(&mut self, _: &KeepAll, _window: &mut Window, cx: &mut Context<Self>) {

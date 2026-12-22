@@ -527,6 +527,7 @@ dependencies = [
  "release_channel",
  "remote",
  "remote_connection",
+ "remote_control",
  "rope",
  "sandbox",
  "schemars 1.0.4",
@@ -15748,6 +15749,22 @@ dependencies = [
  "ui",
  "ui_input",
  "workspace",
+]
+
+[[package]]
+name = "remote_control"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures 0.3.34",
+ "log",
+ "rand 0.9.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tiny_http",
+ "urlencoding",
 ]
 
 [[package]]
