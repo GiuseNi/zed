@@ -25,7 +25,9 @@ pub enum PairingError {
 impl PairingError {
     pub fn message(&self) -> &str {
         match self {
-            Self::NoActiveCode => "Nessun codice attivo: in Zed esegui «remote control: pair device».",
+            Self::NoActiveCode => {
+                "Nessun codice attivo: in Zed esegui «remote control: pair device»."
+            }
             Self::Expired => "Il codice è scaduto: generane uno nuovo in Zed.",
             Self::WrongCode => "Codice errato.",
             Self::TooManyAttempts => "Troppi tentativi: generane uno nuovo in Zed.",

@@ -4262,7 +4262,12 @@ impl ThreadView {
                 })
                 .ok();
         }
-        self.send_content(Task::ready(Ok(Some((content, Vec::new())))), false, window, cx);
+        self.send_content(
+            Task::ready(Ok(Some((content, Vec::new())))),
+            false,
+            window,
+            cx,
+        );
         Ok(())
     }
 
@@ -4323,23 +4328,24 @@ impl ThreadView {
                             elicitation.v1_string_patterns.clone(),
                             &values,
                         );
-                        let content = submission
-                            .validate(&mode.requested_schema)
-                            .map_err(|errors| {
-                                let mut messages: Vec<String> =
-                                    errors.into_values().map(|error| error.to_string()).collect();
-                                messages.sort();
-                                messages.join("\n")
-                            })?;
+                        let content =
+                            submission
+                                .validate(&mode.requested_schema)
+                                .map_err(|errors| {
+                                    let mut messages: Vec<String> = errors
+                                        .into_values()
+                                        .map(|error| error.to_string())
+                                        .collect();
+                                    messages.sort();
+                                    messages.join("\n")
+                                })?;
                         acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                             acp_v2::ElicitationAcceptAction::new().content(content),
                         ))
                     }
-                    acp_v2::ElicitationMode::Url(_) => {
-                        acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
-                            acp_v2::ElicitationAcceptAction::new(),
-                        ))
-                    }
+                    acp_v2::ElicitationMode::Url(_) => acp_v2::CreateElicitationResponse::new(
+                        acp_v2::ElicitationAction::Accept(acp_v2::ElicitationAcceptAction::new()),
+                    ),
                     _ => return Err("Questo tipo di richiesta va gestito dal PC.".to_string()),
                 },
             }

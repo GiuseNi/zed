@@ -408,7 +408,9 @@ impl ElicitationFormSubmission {
 }
 
 /// The form fields of an elicitation, as the remote control phone page draws them.
-pub(crate) fn remote_form_fields(schema: &acp::ElicitationSchema) -> Vec<remote_control::FormField> {
+pub(crate) fn remote_form_fields(
+    schema: &acp::ElicitationSchema,
+) -> Vec<remote_control::FormField> {
     let required = schema.required.as_deref().unwrap_or_default();
     schema
         .properties
@@ -433,18 +435,26 @@ pub(crate) fn remote_form_fields(schema: &acp::ElicitationSchema) -> Vec<remote_
                                     .flatten()
                             })
                             .map(serde_json::Value::from);
-                        (remote_control::FormFieldKind::SingleSelect, options, default)
+                        (
+                            remote_control::FormFieldKind::SingleSelect,
+                            options,
+                            default,
+                        )
                     }
                 }
                 acp::ElicitationPropertySchema::Number(schema) => (
                     remote_control::FormFieldKind::Number,
                     Vec::new(),
-                    schema.default.map(|default| serde_json::Value::from(default.to_string())),
+                    schema
+                        .default
+                        .map(|default| serde_json::Value::from(default.to_string())),
                 ),
                 acp::ElicitationPropertySchema::Integer(schema) => (
                     remote_control::FormFieldKind::Integer,
                     Vec::new(),
-                    schema.default.map(|default| serde_json::Value::from(default.to_string())),
+                    schema
+                        .default
+                        .map(|default| serde_json::Value::from(default.to_string())),
                 ),
                 acp::ElicitationPropertySchema::Boolean(schema) => (
                     remote_control::FormFieldKind::Boolean,
@@ -461,7 +471,8 @@ pub(crate) fn remote_form_fields(schema: &acp::ElicitationSchema) -> Vec<remote_
             Some(remote_control::FormField {
                 name: name.clone(),
                 title: property_title(name, property).to_string(),
-                description: property_description(property).map(|description| description.to_string()),
+                description: property_description(property)
+                    .map(|description| description.to_string()),
                 kind,
                 required: is_required,
                 options: options
@@ -469,7 +480,9 @@ pub(crate) fn remote_form_fields(schema: &acp::ElicitationSchema) -> Vec<remote_
                     .map(|option| remote_control::FormOption {
                         value: option.value,
                         label: option.label.to_string(),
-                        description: option.description.map(|description| description.to_string()),
+                        description: option
+                            .description
+                            .map(|description| description.to_string()),
                     })
                     .collect(),
                 default,

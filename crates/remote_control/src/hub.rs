@@ -519,7 +519,9 @@ mod tests {
     fn older_entries_pages_backwards() -> Result<(), WaitError> {
         let hub = Hub::new();
         hub.set_conversations(vec![summary("a", "Uno")]);
-        let entries = (0..150).map(|index| text_entry(&index.to_string())).collect();
+        let entries = (0..150)
+            .map(|index| text_entry(&index.to_string()))
+            .collect();
         hub.update_entries("a", EntriesUpdate::Reset(entries));
         let latest = hub
             .wait_for_conversation("a", 0, NO_WAIT)?

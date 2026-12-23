@@ -111,7 +111,10 @@ fn accept_loop(server: tiny_http::Server, context: Arc<ServerContext>, stop: Arc
         };
         if active_requests.fetch_add(1, Ordering::SeqCst) >= MAX_ACTIVE_REQUESTS {
             active_requests.fetch_sub(1, Ordering::SeqCst);
-            respond(request, error_reply(503, "Troppe richieste aperte, riprova."));
+            respond(
+                request,
+                error_reply(503, "Troppe richieste aperte, riprova."),
+            );
             continue;
         }
         let guard = ActiveRequestGuard(active_requests.clone());
@@ -427,9 +430,15 @@ fn dispatch_with_outcome(
         );
     }
     match reply_receiver.recv_timeout(ACTION_TIMEOUT) {
-        Ok(Ok(())) => (json_reply(200, &OkBody { ok: true }), DispatchOutcome::Applied),
+        Ok(Ok(())) => (
+            json_reply(200, &OkBody { ok: true }),
+            DispatchOutcome::Applied,
+        ),
         Ok(Err(ActionError::NotFound)) => (
-            error_reply(404, "Conversazione non trovata: forse è stata chiusa sul PC."),
+            error_reply(
+                404,
+                "Conversazione non trovata: forse è stata chiusa sul PC.",
+            ),
             DispatchOutcome::Failed,
         ),
         Ok(Err(ActionError::Conflict(message))) => {
@@ -485,10 +494,7 @@ fn static_asset(request: &Request, content: &'static [u8], content_type: &'stati
         .headers()
         .iter()
         .any(|header| header.field.equiv("If-None-Match") && header.value.as_str() == etag);
-    let mut headers = vec![
-        ("ETag", etag),
-        ("Cache-Control", "no-cache".to_string()),
-    ];
+    let mut headers = vec![("ETag", etag), ("Cache-Control", "no-cache".to_string())];
     if content_type.starts_with("text/html") {
         headers.push((
             "Content-Security-Policy",
@@ -587,7 +593,12 @@ mod tests {
         }
     }
 
-    fn fixture(port: u16) -> Result<(Fixture, futures::channel::mpsc::UnboundedReceiver<ActionRequest>)> {
+    fn fixture(
+        port: u16,
+    ) -> Result<(
+        Fixture,
+        futures::channel::mpsc::UnboundedReceiver<ActionRequest>,
+    )> {
         let directory = std::env::temp_dir().join(format!(
             "remote_control_server_{port}_{}",
             std::process::id()
@@ -712,11 +723,23 @@ mod tests {
         });
         let body = r#"{"request_id":"r1","text":"ciao"}"#;
         assert_eq!(
-            post(port, "/api/conversations/sessione%2F1/message", &fixture.token, body)?.0,
+            post(
+                port,
+                "/api/conversations/sessione%2F1/message",
+                &fixture.token,
+                body
+            )?
+            .0,
             200
         );
         assert_eq!(
-            post(port, "/api/conversations/sessione%2F1/message", &fixture.token, body)?.0,
+            post(
+                port,
+                "/api/conversations/sessione%2F1/message",
+                &fixture.token,
+                body
+            )?
+            .0,
             200
         );
         assert_eq!(
@@ -730,7 +753,9 @@ mod tests {
             400
         );
         drop(fixture);
-        let received = responder.join().map_err(|_| anyhow!("responder panicked"))?;
+        let received = responder
+            .join()
+            .map_err(|_| anyhow!("responder panicked"))?;
         assert_eq!(
             received,
             vec![RemoteAction::SendMessage {
@@ -757,15 +782,29 @@ mod tests {
         let submit = r#"{"input_id":"e1","action":"submit","values":{"scelta":"a","altro":true}}"#;
         assert_eq!(post(port, path, &fixture.token, submit)?.0, 200);
         assert_eq!(
-            post(port, path, &fixture.token, r#"{"input_id":"e1","action":"decline"}"#)?.0,
+            post(
+                port,
+                path,
+                &fixture.token,
+                r#"{"input_id":"e1","action":"decline"}"#
+            )?
+            .0,
             200
         );
         assert_eq!(
-            post(port, path, &fixture.token, r#"{"input_id":"","action":"cancel"}"#)?.0,
+            post(
+                port,
+                path,
+                &fixture.token,
+                r#"{"input_id":"","action":"cancel"}"#
+            )?
+            .0,
             400
         );
         drop(fixture);
-        let received = responder.join().map_err(|_| anyhow!("responder panicked"))?;
+        let received = responder
+            .join()
+            .map_err(|_| anyhow!("responder panicked"))?;
         let mut values = serde_json::Map::new();
         values.insert("scelta".to_string(), serde_json::Value::from("a"));
         values.insert("altro".to_string(), serde_json::Value::from(true));
@@ -794,7 +833,13 @@ mod tests {
         let text = "a".repeat(MAX_BODY_BYTES + 10);
         let body = format!(r#"{{"request_id":"r1","text":"{text}"}}"#);
         assert_eq!(
-            post(port, "/api/conversations/sessione%2F1/message", &fixture.token, &body)?.0,
+            post(
+                port,
+                "/api/conversations/sessione%2F1/message",
+                &fixture.token,
+                &body
+            )?
+            .0,
             413
         );
         Ok(())

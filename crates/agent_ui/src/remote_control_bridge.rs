@@ -10,8 +10,8 @@ use acp_thread::{
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, Global, Subscription, Task,
-    WeakEntity, actions,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, Global, Subscription, Task, WeakEntity,
+    actions,
 };
 use remote_control::{
     ActionError, ActionReply, ActionRequest, Config, ConversationStatus, ConversationSummary,
@@ -187,7 +187,9 @@ impl RemoteControlBridge {
             Err(error) => {
                 log::error!("remote control: {error:#}");
                 notify(
-                    format!("Remote control: impossibile leggere i dispositivi abbinati ({error})."),
+                    format!(
+                        "Remote control: impossibile leggere i dispositivi abbinati ({error})."
+                    ),
                     cx,
                 );
                 return;
@@ -339,7 +341,10 @@ impl RemoteControlBridge {
             Ok(()) => notify("Tutti i dispositivi sono stati scollegati.".to_string(), cx),
             Err(error) => {
                 log::error!("remote control: {error:#}");
-                notify(format!("Remote control: impossibile scollegare i dispositivi ({error})."), cx);
+                notify(
+                    format!("Remote control: impossibile scollegare i dispositivi ({error})."),
+                    cx,
+                );
             }
         }
     }
@@ -360,10 +365,12 @@ impl RemoteControlBridge {
         for conversation in &found {
             if !self.tracked.contains_key(&conversation.id) {
                 let id = conversation.id.clone();
-                let subscription =
-                    cx.subscribe(&conversation.thread, move |this, thread, event: &AcpThreadEvent, cx| {
+                let subscription = cx.subscribe(
+                    &conversation.thread,
+                    move |this, thread, event: &AcpThreadEvent, cx| {
                         this.on_thread_event(&id, &thread, event, cx);
-                    });
+                    },
+                );
                 self.tracked.insert(
                     conversation.id.clone(),
                     TrackedConversation {
@@ -392,8 +399,7 @@ impl RemoteControlBridge {
             };
             let entries = thread.read(cx).entries();
             let len = entries.len();
-            if !tracked.needs_reset && tracked.dirty_entries.is_empty() && tracked.sent_len == len
-            {
+            if !tracked.needs_reset && tracked.dirty_entries.is_empty() && tracked.sent_len == len {
                 continue;
             }
             let update = if tracked.needs_reset {
@@ -484,10 +490,7 @@ impl RemoteControlBridge {
             .tracked
             .get(&conversation_id)
             .ok_or(ActionError::NotFound)?;
-        let thread_view = tracked
-            .thread_view
-            .upgrade()
-            .ok_or(ActionError::NotFound)?;
+        let thread_view = tracked.thread_view.upgrade().ok_or(ActionError::NotFound)?;
         let window = tracked.window;
         match action {
             RemoteAction::SendMessage { text, .. } => window
@@ -520,7 +523,9 @@ impl RemoteControlBridge {
             RemoteAction::AnswerInput {
                 input_id, answer, ..
             } => thread_view
-                .update(cx, |view, cx| view.remote_answer_input(&input_id, answer, cx))
+                .update(cx, |view, cx| {
+                    view.remote_answer_input(&input_id, answer, cx)
+                })
                 .map_err(ActionError::Conflict),
         }
     }
@@ -595,20 +600,22 @@ fn conversation_summary(
         .thread_view
         .read(cx)
         .remote_pending_permission(cx)
-        .map(|(request_id, tool_call_id, allow_blocked)| PermissionPrompt {
-            request_id: permission_request_id_string(request_id),
-            title: tool_call_id
-                .and_then(|tool_call_id| {
-                    thread.entries().iter().find_map(|entry| match entry {
-                        AgentThreadEntry::ToolCall(call) if call.id == tool_call_id => {
-                            Some(truncate(call.label.read(cx).source(), MAX_TITLE_CHARS))
-                        }
-                        _ => None,
+        .map(
+            |(request_id, tool_call_id, allow_blocked)| PermissionPrompt {
+                request_id: permission_request_id_string(request_id),
+                title: tool_call_id
+                    .and_then(|tool_call_id| {
+                        thread.entries().iter().find_map(|entry| match entry {
+                            AgentThreadEntry::ToolCall(call) if call.id == tool_call_id => {
+                                Some(truncate(call.label.read(cx).source(), MAX_TITLE_CHARS))
+                            }
+                            _ => None,
+                        })
                     })
-                })
-                .unwrap_or_else(|| "richiesta dell'agente".to_string()),
-            allow_blocked,
-        });
+                    .unwrap_or_else(|| "richiesta dell'agente".to_string()),
+                allow_blocked,
+            },
+        );
     let input = conversation.thread_view.read(cx).remote_pending_input(cx);
     let status = if permission.is_some() {
         ConversationStatus::WaitingForPermission
