@@ -10,7 +10,9 @@ use sha2::{Digest as _, Sha256};
 use tiny_http::{Header, Method, Request, Response};
 
 use crate::hub::WaitError;
-use crate::{ActionError, ActionRequest, Hub, InputAnswer, Pairing, RemoteAction};
+use crate::{
+    ActionError, ActionRequest, Hub, InputAnswer, Pairing, PushNotifications, RemoteAction,
+};
 
 const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(25);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,6 +29,7 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("../web/icon.svg");
 const FIGTREE_WOFF2: &[u8] = include_bytes!("../web/figtree.woff2");
+const SERVICE_WORKER: &str = include_str!("../web/service-worker.js");
 
 /// The HTTP server. It listens on loopback only: `tailscale serve` is the only way in from
 /// other devices. Dropping it stops accepting connections within [`ACCEPT_POLL_INTERVAL`].
@@ -38,6 +41,7 @@ pub struct RemoteControlServer {
 struct ServerContext {
     hub: Arc<Hub>,
     pairing: Arc<Pairing>,
+    push: Arc<PushNotifications>,
     actions: UnboundedSender<ActionRequest>,
 }
 
@@ -48,6 +52,7 @@ impl RemoteControlServer {
         port: u16,
         hub: Arc<Hub>,
         pairing: Arc<Pairing>,
+        push: Arc<PushNotifications>,
         actions: UnboundedSender<ActionRequest>,
     ) -> Result<Self> {
         let address = format!("127.0.0.1:{port}");
@@ -66,6 +71,7 @@ impl RemoteControlServer {
         let context = Arc::new(ServerContext {
             hub,
             pairing,
+            push,
             actions,
         });
         std::thread::Builder::new()
@@ -186,6 +192,13 @@ fn route(request: &mut Request, context: &ServerContext) -> Reply {
         (Method::Get, "/figtree.woff2") => {
             return static_asset(request, FIGTREE_WOFF2, "font/woff2");
         }
+        (Method::Get, "/service-worker.js") => {
+            return static_asset(
+                request,
+                SERVICE_WORKER.as_bytes(),
+                "text/javascript; charset=utf-8",
+            );
+        }
         (Method::Post, "/api/pair") => return pair(request, context),
         _ => {}
     }
@@ -193,12 +206,35 @@ fn route(request: &mut Request, context: &ServerContext) -> Reply {
     let Some(rest) = path.strip_prefix("/api/") else {
         return error_reply(404, "Pagina non trovata.");
     };
-    if !is_authorized(request, context) {
+    let Some(token) = authorized_token(request, context) else {
         return error_reply(401, "Dispositivo non abbinato.");
-    }
+    };
 
     let segments: Vec<&str> = rest.split('/').collect();
     match (&method, segments.as_slice()) {
+        (Method::Get, ["push", "key"]) => json_reply(
+            200,
+            &PushKeyReply {
+                public_key: context.push.public_key(),
+            },
+        ),
+        (Method::Post, ["push", "subscription"]) => {
+            let subscription: serde_json::Value = match read_json(request) {
+                Ok(subscription) => subscription,
+                Err(reply) => return reply,
+            };
+            match context.push.subscribe(&token, subscription) {
+                Ok(()) => json_reply(200, &OkBody { ok: true }),
+                Err(message) => error_reply(400, &message),
+            }
+        }
+        (Method::Delete, ["push", "subscription"]) => match context.push.unsubscribe(&token) {
+            Ok(()) => json_reply(200, &OkBody { ok: true }),
+            Err(error) => {
+                log::error!("remote control: {error:#}");
+                error_reply(500, "Zed non è riuscito a togliere l'iscrizione.")
+            }
+        },
         (Method::Get, ["conversations"]) => {
             let since = query_number(query, "since").unwrap_or(0);
             match context.hub.wait_for_list(since, LONG_POLL_TIMEOUT) {
@@ -314,6 +350,11 @@ struct InputBody {
 #[derive(Serialize)]
 struct ErrorBody<'a> {
     error: &'a str,
+}
+
+#[derive(Serialize)]
+struct PushKeyReply<'a> {
+    public_key: &'a str,
 }
 
 #[derive(Serialize)]
@@ -454,13 +495,15 @@ fn dispatch_with_outcome(
     }
 }
 
-fn is_authorized(request: &Request, context: &ServerContext) -> bool {
+fn authorized_token(request: &Request, context: &ServerContext) -> Option<String> {
     request
         .headers()
         .iter()
         .find(|header| header.field.equiv("Authorization"))
         .and_then(|header| header.value.as_str().strip_prefix("Bearer "))
-        .is_some_and(|token| context.pairing.is_authorized(token.trim()))
+        .map(str::trim)
+        .filter(|token| context.pairing.is_authorized(token))
+        .map(str::to_string)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(request: &mut Request) -> Result<T, Reply> {
@@ -582,6 +625,7 @@ mod tests {
     struct Fixture {
         server: RemoteControlServer,
         hub: Arc<Hub>,
+        push: Arc<PushNotifications>,
         token: String,
         directory: std::path::PathBuf,
     }
@@ -605,6 +649,7 @@ mod tests {
         ));
         std::fs::remove_dir_all(&directory).ok();
         let pairing = Arc::new(Pairing::load(&directory)?);
+        let push = Arc::new(PushNotifications::load(&directory)?);
         let code = pairing.start_pairing();
         let token = pairing
             .redeem(&code, "test")
@@ -619,11 +664,12 @@ mod tests {
             input: None,
         }]);
         let (sender, receiver) = futures::channel::mpsc::unbounded();
-        let server = RemoteControlServer::start(port, hub.clone(), pairing, sender)?;
+        let server = RemoteControlServer::start(port, hub.clone(), pairing, push.clone(), sender)?;
         Ok((
             Fixture {
                 server,
                 hub,
+                push,
                 token,
                 directory,
             },
@@ -823,6 +869,56 @@ mod tests {
                 },
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn phones_subscribe_to_notifications() -> Result<()> {
+        let (fixture, _receiver) = fixture(47405)?;
+        let port = fixture.server.port();
+
+        let (status, body) = get(port, "/api/push/key", Some(&fixture.token))?;
+        assert_eq!(status, 200);
+        let key: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(key["public_key"], fixture.push.public_key());
+        let (status, _) = get(port, "/api/push/key", None)?;
+        assert_eq!(status, 401);
+
+        let subscription = serde_json::json!({
+            "endpoint": "https://web.push.apple.com/prova",
+            "expirationTime": null,
+            "keys": {
+                "p256dh": "BLn9b-VR0ca83knDNZ32dCHGyjJp-1riX9ZTN40MqV8K_LpQmLqxC_DoHvqvFXO_nGdAB4W9dogZb_sM-uV4JbY",
+                "auth": "_ordMnz7uTCmrpBTeUV4Bw",
+            },
+        })
+        .to_string();
+        let (status, _) = post(
+            port,
+            "/api/push/subscription",
+            &fixture.token,
+            &subscription,
+        )?;
+        assert_eq!(status, 200);
+        assert!(fixture.push.has_subscriptions());
+
+        let (status, _) = post(port, "/api/push/subscription", &fixture.token, "{}")?;
+        assert_eq!(status, 400);
+
+        let (status, _) = http(
+            port,
+            &format!(
+                "DELETE /api/push/subscription HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                fixture.token
+            ),
+        )?;
+        assert_eq!(status, 200);
+        assert!(!fixture.push.has_subscriptions());
+
+        let (status, body) = get(port, "/service-worker.js", None)?;
+        assert_eq!(status, 200);
+        assert!(body.contains("push"));
         Ok(())
     }
 

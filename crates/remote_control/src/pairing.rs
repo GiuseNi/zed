@@ -186,7 +186,7 @@ fn save_devices(path: &Path, devices: &[Device]) -> Result<()> {
     crate::write_atomically(path, &serde_json::to_vec_pretty(&file)?)
 }
 
-fn token_hash(token: &str) -> String {
+pub(crate) fn token_hash(token: &str) -> String {
     Sha256::digest(token.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
