@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acp_thread::{
-    AcpThread, AcpThreadEvent, AgentThreadEntry, AssistantMessageChunk, PermissionRequestId,
-    ThreadStatus, ToolCallStatus,
+    AcpThread, AcpThreadEvent, AgentThreadEntry, AssistantMessageChunk, ElicitationStatus,
+    PermissionRequestId, ThreadStatus, ToolCallStatus,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -397,7 +397,12 @@ impl RemoteControlBridge {
                 continue;
             }
             let update = if tracked.needs_reset {
-                EntriesUpdate::Reset(entries.iter().map(|entry| entry_snapshot(entry, cx)).collect())
+                EntriesUpdate::Reset(
+                    entries
+                        .iter()
+                        .map(|entry| entry_snapshot(entry, thread.read(cx), cx))
+                        .collect(),
+                )
             } else {
                 let changed: BTreeSet<usize> = tracked
                     .dirty_entries
@@ -413,7 +418,7 @@ impl RemoteControlBridge {
                         .filter_map(|index| {
                             entries
                                 .get(index)
-                                .map(|entry| (index, entry_snapshot(entry, cx)))
+                                .map(|entry| (index, entry_snapshot(entry, thread.read(cx), cx)))
                         })
                         .collect(),
                 }
@@ -443,7 +448,9 @@ impl RemoteControlBridge {
             // and removals shift indices: both are rare, so rebuild everything.
             AcpThreadEvent::EntriesRemoved(_)
             | AcpThreadEvent::ToolAuthorizationRequested(_)
-            | AcpThreadEvent::ToolAuthorizationReceived(_) => {
+            | AcpThreadEvent::ToolAuthorizationReceived(_)
+            | AcpThreadEvent::ElicitationRequested(_)
+            | AcpThreadEvent::ElicitationResponded(_) => {
                 tracked.needs_reset = true;
             }
             AcpThreadEvent::Error
@@ -468,7 +475,10 @@ impl RemoteControlBridge {
             | RemoteAction::ResolvePermission {
                 conversation_id, ..
             }
-            | RemoteAction::Stop { conversation_id } => conversation_id.clone(),
+            | RemoteAction::Stop { conversation_id }
+            | RemoteAction::AnswerInput {
+                conversation_id, ..
+            } => conversation_id.clone(),
         };
         let tracked = self
             .tracked
@@ -507,6 +517,11 @@ impl RemoteControlBridge {
                 thread_view.update(cx, |view, cx| view.cancel_generation(cx));
                 Ok(())
             }
+            RemoteAction::AnswerInput {
+                input_id, answer, ..
+            } => thread_view
+                .update(cx, |view, cx| view.remote_answer_input(&input_id, answer, cx))
+                .map_err(ActionError::Conflict),
         }
     }
 }
@@ -532,6 +547,10 @@ fn collect_conversations(cx: &App) -> Vec<FoundConversation> {
                 continue;
             };
             let thread = thread_view.read(cx).thread.clone();
+            // The panel keeps an empty new chat in memory but hides it until its first message.
+            if thread.read(cx).entries().is_empty() {
+                continue;
+            }
             let id = thread.read(cx).session_id().0.to_string();
             if seen.insert(id.clone()) {
                 found.push(FoundConversation {
@@ -590,8 +609,11 @@ fn conversation_summary(
                 .unwrap_or_else(|| "richiesta dell'agente".to_string()),
             allow_blocked,
         });
+    let input = conversation.thread_view.read(cx).remote_pending_input(cx);
     let status = if permission.is_some() {
         ConversationStatus::WaitingForPermission
+    } else if input.is_some() {
+        ConversationStatus::WaitingForInput
     } else if thread.status() == ThreadStatus::Generating {
         ConversationStatus::Working
     } else if errored {
@@ -605,6 +627,7 @@ fn conversation_summary(
         project: conversation.project.clone(),
         status,
         permission,
+        input,
     }
 }
 
@@ -619,7 +642,7 @@ fn permission_request_id_string(request_id: PermissionRequestId) -> String {
     }
 }
 
-fn entry_snapshot(entry: &AgentThreadEntry, cx: &App) -> EntrySnapshot {
+fn entry_snapshot(entry: &AgentThreadEntry, thread: &AcpThread, cx: &App) -> EntrySnapshot {
     match entry {
         AgentThreadEntry::UserMessage(message) => EntrySnapshot {
             kind: EntryKind::User,
@@ -664,12 +687,31 @@ fn entry_snapshot(entry: &AgentThreadEntry, cx: &App) -> EntrySnapshot {
             thought: false,
             tool: None,
         },
-        AgentThreadEntry::Elicitation(_) => EntrySnapshot {
-            kind: EntryKind::Other,
-            text: "L'agente ha fatto una domanda: rispondi dal PC.".to_string(),
-            thought: false,
-            tool: None,
-        },
+        AgentThreadEntry::Elicitation(id) => {
+            let text = match thread.elicitation(id) {
+                Some((_, elicitation)) => {
+                    let outcome = match elicitation.status {
+                        ElicitationStatus::Pending { .. } => "in attesa di risposta",
+                        ElicitationStatus::Accepted | ElicitationStatus::Completed => {
+                            "risposta inviata"
+                        }
+                        ElicitationStatus::Declined => "rifiutata",
+                        ElicitationStatus::Canceled => "annullata",
+                    };
+                    format!(
+                        "Domanda dell'agente ({outcome}): {}",
+                        elicitation.request.message
+                    )
+                }
+                None => "Domanda dell'agente.".to_string(),
+            };
+            EntrySnapshot {
+                kind: EntryKind::Other,
+                text: truncate(&text, MAX_ENTRY_TEXT_CHARS),
+                thought: false,
+                tool: None,
+            }
+        }
         AgentThreadEntry::ContextCompaction(_) => EntrySnapshot {
             kind: EntryKind::Other,
             text: "Contesto compattato.".to_string(),

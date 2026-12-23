@@ -4266,6 +4266,88 @@ impl ThreadView {
         Ok(())
     }
 
+    /// The oldest question from the agent that still waits for an answer.
+    pub(crate) fn remote_pending_input(&self, cx: &App) -> Option<remote_control::InputRequest> {
+        let thread = self.thread.read(cx);
+        thread.entries().iter().find_map(|entry| {
+            let AgentThreadEntry::Elicitation(id) = entry else {
+                return None;
+            };
+            let (_, elicitation) = thread.elicitation(id)?;
+            if !matches!(elicitation.status, ElicitationStatus::Pending { .. }) {
+                return None;
+            }
+            let (fields, url) = match &elicitation.request.mode {
+                acp_v2::ElicitationMode::Form(mode) => (
+                    super::elicitation::remote_form_fields(&mode.requested_schema),
+                    None,
+                ),
+                acp_v2::ElicitationMode::Url(mode) => (Vec::new(), Some(mode.url.clone())),
+                _ => return None,
+            };
+            Some(remote_control::InputRequest {
+                id: id.0.to_string(),
+                message: elicitation.request.message.clone(),
+                fields,
+                url,
+            })
+        })
+    }
+
+    pub(crate) fn remote_answer_input(
+        &mut self,
+        input_id: &str,
+        answer: remote_control::InputAnswer,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let elicitation_id = ElicitationEntryId(input_id.into());
+        let response = {
+            let thread = self.thread.read(cx);
+            let Some((_, elicitation)) = thread.elicitation(&elicitation_id) else {
+                return Err("La richiesta non esiste più.".to_string());
+            };
+            if !matches!(elicitation.status, ElicitationStatus::Pending { .. }) {
+                return Err("La richiesta è già stata gestita.".to_string());
+            }
+            match answer {
+                remote_control::InputAnswer::Decline => {
+                    acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Decline)
+                }
+                remote_control::InputAnswer::Cancel => {
+                    acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Cancel)
+                }
+                remote_control::InputAnswer::Submit(values) => match &elicitation.request.mode {
+                    acp_v2::ElicitationMode::Form(mode) => {
+                        let submission = super::elicitation::remote_form_submission(
+                            &mode.requested_schema,
+                            elicitation.v1_string_patterns.clone(),
+                            &values,
+                        );
+                        let content = submission
+                            .validate(&mode.requested_schema)
+                            .map_err(|errors| {
+                                let mut messages: Vec<String> =
+                                    errors.into_values().map(|error| error.to_string()).collect();
+                                messages.sort();
+                                messages.join("\n")
+                            })?;
+                        acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
+                            acp_v2::ElicitationAcceptAction::new().content(content),
+                        ))
+                    }
+                    acp_v2::ElicitationMode::Url(_) => {
+                        acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
+                            acp_v2::ElicitationAcceptAction::new(),
+                        ))
+                    }
+                    _ => return Err("Questo tipo di richiesta va gestito dal PC.".to_string()),
+                },
+            }
+        };
+        self.respond_to_elicitation(elicitation_id, response, cx);
+        Ok(())
+    }
+
     // edits
 
     pub fn keep_all(&mut self, _: &KeepAll, _window: &mut Window, cx: &mut Context<Self>) {

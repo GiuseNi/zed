@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 use tiny_http::{Header, Method, Request, Response};
 
 use crate::hub::WaitError;
-use crate::{ActionError, ActionRequest, Hub, Pairing, RemoteAction};
+use crate::{ActionError, ActionRequest, Hub, InputAnswer, Pairing, RemoteAction};
 
 const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(25);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -238,6 +238,12 @@ fn route(request: &mut Request, context: &ServerContext) -> Reply {
                 },
             )
         }
+        (Method::Post, ["conversations", id, "input"]) => {
+            let Some(id) = decode_segment(id) else {
+                return error_reply(400, "Indirizzo non valido.");
+            };
+            answer_input(request, context, id)
+        }
         (Method::Post, ["conversations", id, "stop"]) => {
             let Some(id) = decode_segment(id) else {
                 return error_reply(400, "Indirizzo non valido.");
@@ -276,6 +282,22 @@ struct PermissionBody {
     allow: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InputChoice {
+    Submit,
+    Decline,
+    Cancel,
+}
+
+#[derive(Deserialize)]
+struct InputBody {
+    input_id: String,
+    action: InputChoice,
+    #[serde(default)]
+    values: serde_json::Map<String, serde_json::Value>,
+}
+
 #[derive(Serialize)]
 struct ErrorBody<'a> {
     error: &'a str,
@@ -302,6 +324,29 @@ fn pair(request: &mut Request, context: &ServerContext) -> Reply {
             error_reply(status, error.message())
         }
     }
+}
+
+fn answer_input(request: &mut Request, context: &ServerContext, conversation_id: String) -> Reply {
+    let body: InputBody = match read_json(request) {
+        Ok(body) => body,
+        Err(reply) => return reply,
+    };
+    if body.input_id.is_empty() || body.input_id.len() > MAX_REQUEST_ID_BYTES {
+        return error_reply(400, "Richiesta non valida.");
+    }
+    let answer = match body.action {
+        InputChoice::Submit => InputAnswer::Submit(body.values),
+        InputChoice::Decline => InputAnswer::Decline,
+        InputChoice::Cancel => InputAnswer::Cancel,
+    };
+    dispatch(
+        context,
+        RemoteAction::AnswerInput {
+            conversation_id,
+            input_id: body.input_id,
+            answer,
+        },
+    )
 }
 
 fn send_message(request: &mut Request, context: &ServerContext, conversation_id: String) -> Reply {
@@ -550,6 +595,7 @@ mod tests {
             project: "zed".to_string(),
             status: ConversationStatus::Idle,
             permission: None,
+            input: None,
         }]);
         let (sender, receiver) = futures::channel::mpsc::unbounded();
         let server = RemoteControlServer::start(port, hub.clone(), pairing, sender)?;
@@ -681,6 +727,52 @@ mod tests {
                 conversation_id: "sessione/1".to_string(),
                 text: "ciao".to_string(),
             }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn input_answers_reach_zed() -> Result<()> {
+        let (fixture, mut receiver) = fixture(47404)?;
+        let port = fixture.server.port();
+        let responder = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            while let Some(request) = futures::executor::block_on(receiver.next()) {
+                received.push(request.action.clone());
+                request.reply.send(Ok(())).ok();
+            }
+            received
+        });
+        let path = "/api/conversations/sessione%2F1/input";
+        let submit = r#"{"input_id":"e1","action":"submit","values":{"scelta":"a","altro":true}}"#;
+        assert_eq!(post(port, path, &fixture.token, submit)?.0, 200);
+        assert_eq!(
+            post(port, path, &fixture.token, r#"{"input_id":"e1","action":"decline"}"#)?.0,
+            200
+        );
+        assert_eq!(
+            post(port, path, &fixture.token, r#"{"input_id":"","action":"cancel"}"#)?.0,
+            400
+        );
+        drop(fixture);
+        let received = responder.join().map_err(|_| anyhow!("responder panicked"))?;
+        let mut values = serde_json::Map::new();
+        values.insert("scelta".to_string(), serde_json::Value::from("a"));
+        values.insert("altro".to_string(), serde_json::Value::from(true));
+        assert_eq!(
+            received,
+            vec![
+                RemoteAction::AnswerInput {
+                    conversation_id: "sessione/1".to_string(),
+                    input_id: "e1".to_string(),
+                    answer: InputAnswer::Submit(values),
+                },
+                RemoteAction::AnswerInput {
+                    conversation_id: "sessione/1".to_string(),
+                    input_id: "e1".to_string(),
+                    answer: InputAnswer::Decline,
+                },
+            ]
         );
         Ok(())
     }

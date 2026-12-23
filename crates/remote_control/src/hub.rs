@@ -400,6 +400,7 @@ mod tests {
             project: "progetto".to_string(),
             status: ConversationStatus::Idle,
             permission: None,
+            input: None,
         }
     }
 

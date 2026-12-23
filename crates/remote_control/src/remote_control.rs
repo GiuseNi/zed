@@ -20,6 +20,7 @@ pub struct ConversationSummary {
     pub project: String,
     pub status: ConversationStatus,
     pub permission: Option<PermissionPrompt>,
+    pub input: Option<InputRequest>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -28,6 +29,7 @@ pub enum ConversationStatus {
     Idle,
     Working,
     WaitingForPermission,
+    WaitingForInput,
     Error,
 }
 
@@ -38,6 +40,59 @@ pub struct PermissionPrompt {
     /// The desktop blocks "allow" until the user reviews suspicious Unicode in the command;
     /// the phone must not bypass that review.
     pub allow_blocked: bool,
+}
+
+/// A question the agent asked through a form (an ACP elicitation), still waiting for an answer.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct InputRequest {
+    pub id: String,
+    pub message: String,
+    pub fields: Vec<FormField>,
+    /// Set when the agent asks the user to open a page instead of filling a form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FormField {
+    pub name: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub kind: FormFieldKind,
+    pub required: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<FormOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormFieldKind {
+    Text,
+    Number,
+    Integer,
+    Boolean,
+    SingleSelect,
+    MultiSelect,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FormOption {
+    pub value: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputAnswer {
+    /// Field values as the phone sent them: strings for text, numbers and single choices,
+    /// booleans for checkboxes, string arrays for multiple choices.
+    Submit(serde_json::Map<String, serde_json::Value>),
+    Decline,
+    Cancel,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -112,6 +167,11 @@ pub enum RemoteAction {
     },
     Stop {
         conversation_id: String,
+    },
+    AnswerInput {
+        conversation_id: String,
+        input_id: String,
+        answer: InputAnswer,
     },
 }
 
