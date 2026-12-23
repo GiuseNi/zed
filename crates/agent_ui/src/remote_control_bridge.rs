@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use acp_thread::{
     AcpThread, AcpThreadEvent, AgentThreadEntry, AssistantMessageChunk, ElicitationStatus,
@@ -9,15 +9,19 @@ use acp_thread::{
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
+use futures::future::Either;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, Global, Subscription, Task, WeakEntity,
     actions,
 };
+use http_client::{AsyncBody, HttpClient, StatusCode};
 use remote_control::{
     ActionError, ActionReply, ActionRequest, Config, ConversationStatus, ConversationSummary,
-    EntriesUpdate, EntryKind, EntrySnapshot, Hub, Pairing, PermissionPrompt, RemoteAction,
-    RemoteControlServer, ToolGroup, ToolSnapshot, ToolStatus,
+    EntriesUpdate, EntryKind, EntrySnapshot, Hub, NotificationWatcher, Pairing, PermissionPrompt,
+    PushNotification, PushNotifications, RemoteAction, RemoteControlServer, ToolGroup,
+    ToolSnapshot, ToolStatus,
 };
+use util::ResultExt as _;
 use workspace::Workspace;
 use workspace::notifications::simple_message_notification::MessageNotification;
 use workspace::notifications::{NotificationId, show_app_notification};
@@ -43,6 +47,12 @@ actions!(
 const REFRESH_INTERVAL: Duration = Duration::from_millis(300);
 /// With no phone asking for data, Zed stops building snapshots after this long.
 const IDLE_AFTER: Duration = Duration::from_secs(90);
+/// The page keeps a long poll open, renewed at least every 25 seconds while it is on screen:
+/// with no request for this long, the phone is not looking and notifications are worth sending.
+const PHONE_AWAY_AFTER: Duration = Duration::from_secs(40);
+/// With the phone away, statuses are only needed for notifications, so check them less often.
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+const PUSH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ENTRY_TEXT_CHARS: usize = 20_000;
 const MAX_TITLE_CHARS: usize = 200;
 
@@ -61,6 +71,9 @@ pub fn init(cx: &mut App) {
     let bridge = cx.new(|_| RemoteControlBridge {
         directory,
         pairing: None,
+        push: None,
+        watcher: NotificationWatcher::default(),
+        last_watch: None,
         state: BridgeState::Stopped,
         tracked: HashMap::new(),
     });
@@ -124,6 +137,9 @@ enum BridgeState {
 struct RemoteControlBridge {
     directory: PathBuf,
     pairing: Option<Arc<Pairing>>,
+    push: Option<Arc<PushNotifications>>,
+    watcher: NotificationWatcher,
+    last_watch: Option<Instant>,
     state: BridgeState,
     tracked: HashMap<String, TrackedConversation>,
 }
@@ -155,6 +171,15 @@ impl RemoteControlBridge {
         let pairing = Arc::new(Pairing::load(&self.directory)?);
         self.pairing = Some(pairing.clone());
         Ok(pairing)
+    }
+
+    fn push(&mut self) -> anyhow::Result<Arc<PushNotifications>> {
+        if let Some(push) = &self.push {
+            return Ok(push.clone());
+        }
+        let push = Arc::new(PushNotifications::load(&self.directory)?);
+        self.push = Some(push.clone());
+        Ok(push)
     }
 
     fn save_enabled(&self, enabled: bool) {
@@ -195,6 +220,17 @@ impl RemoteControlBridge {
                 return;
             }
         };
+        let push = match self.push() {
+            Ok(push) => push,
+            Err(error) => {
+                log::error!("remote control: {error:#}");
+                notify(
+                    format!("Remote control: impossibile leggere le notifiche ({error})."),
+                    cx,
+                );
+                return;
+            }
+        };
         let config = Config::load(&self.directory).unwrap_or_else(|error| {
             log::error!("remote control: {error:#}");
             Config::default()
@@ -204,7 +240,7 @@ impl RemoteControlBridge {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
         let start = cx.background_spawn({
             let hub = hub.clone();
-            async move { RemoteControlServer::start(port, hub, pairing, sender) }
+            async move { RemoteControlServer::start(port, hub, pairing, push, sender) }
         });
         let task = cx.spawn(async move |this, cx| {
             let result = start.await;
@@ -300,6 +336,8 @@ impl RemoteControlBridge {
         }
         self.state = BridgeState::Stopped;
         self.tracked.clear();
+        self.watcher = NotificationWatcher::default();
+        self.last_watch = None;
     }
 
     fn pair_device(&mut self, cx: &mut Context<Self>) {
@@ -337,7 +375,8 @@ impl RemoteControlBridge {
                 return;
             }
         };
-        match pairing.unpair_all() {
+        let removed_subscriptions = self.push().and_then(|push| push.remove_all());
+        match pairing.unpair_all().and(removed_subscriptions) {
             Ok(()) => notify("Tutti i dispositivi sono stati scollegati.".to_string(), cx),
             Err(error) => {
                 log::error!("remote control: {error:#}");
@@ -354,7 +393,21 @@ impl RemoteControlBridge {
             BridgeState::Running { hub, .. } => hub.clone(),
             _ => return,
         };
-        if hub.is_idle(IDLE_AFTER) {
+        let phone_active = !hub.is_idle(IDLE_AFTER);
+        let watching = self
+            .push
+            .as_ref()
+            .is_some_and(|push| push.has_subscriptions());
+        if !watching {
+            self.watcher = NotificationWatcher::default();
+            self.last_watch = None;
+        }
+        let now = Instant::now();
+        let watch_due = watching
+            && self.last_watch.is_none_or(|last_watch| {
+                now.saturating_duration_since(last_watch) >= WATCH_INTERVAL
+            });
+        if !phone_active && !watch_due {
             return;
         }
 
@@ -390,6 +443,18 @@ impl RemoteControlBridge {
                 .get(&conversation.id)
                 .is_some_and(|tracked| tracked.errored);
             summaries.push(conversation_summary(conversation, errored, cx));
+        }
+        if watching {
+            self.last_watch = Some(now);
+            let notifications = self.watcher.observe(&summaries, now);
+            if !notifications.is_empty() && hub.is_idle(PHONE_AWAY_AFTER) && !zed_is_focused(cx) {
+                for notification in notifications {
+                    self.send_notification(notification, cx);
+                }
+            }
+        }
+        if !phone_active {
+            return;
         }
         hub.set_conversations(summaries);
 
@@ -434,6 +499,39 @@ impl RemoteControlBridge {
             tracked.dirty_entries.clear();
             tracked.sent_len = len;
         }
+    }
+
+    /// Sends in the background with a timeout, so a slow push service never holds up Zed.
+    fn send_notification(&self, notification: PushNotification, cx: &mut Context<Self>) {
+        let Some(push) = self.push.clone() else {
+            return;
+        };
+        let http_client: Arc<dyn HttpClient> = cx.http_client();
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            for delivery in push.deliveries(&notification) {
+                let send = http_client.send(delivery.request.map(AsyncBody::from));
+                let timeout = std::pin::pin!(executor.timer(PUSH_TIMEOUT));
+                match futures::future::select(send, timeout).await {
+                    Either::Left((Ok(response), _)) => {
+                        let status = response.status();
+                        // The phone unsubscribed or the subscription expired.
+                        if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+                            push.remove_endpoint(&delivery.endpoint).log_err();
+                        } else if !status.is_success() {
+                            log::warn!("remote control: the push service answered {status}");
+                        }
+                    }
+                    Either::Left((Err(error), _)) => {
+                        log::warn!("remote control: failed to send a notification: {error:#}");
+                    }
+                    Either::Right(_) => {
+                        log::warn!("remote control: sending a notification timed out");
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     fn on_thread_event(
@@ -569,6 +667,14 @@ fn collect_conversations(cx: &App) -> Vec<FoundConversation> {
         }
     }
     found
+}
+
+fn zed_is_focused(cx: &mut App) -> bool {
+    cx.windows().into_iter().any(|window| {
+        window
+            .update(cx, |_, window, _| window.is_window_active())
+            .unwrap_or(false)
+    })
 }
 
 fn project_name(workspace: &Workspace, cx: &App) -> String {

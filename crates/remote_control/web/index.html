@@ -243,6 +243,20 @@
 
   /* ---- Conversation list ---- */
   #list { padding: 0 20px calc(env(safe-area-inset-bottom) + 24px); }
+
+  /* ---- Notifications ---- */
+  #notify-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 4px 20px 0;
+    padding: 10px 10px 10px 16px;
+    border-radius: 16px;
+    background: var(--surface);
+    box-shadow: var(--shadow-small);
+  }
+  #notify-text { flex: 1; color: var(--muted); font-size: 14px; line-height: 1.4; }
+  #notify-button { flex: none; min-height: 36px; padding: 6px 14px; font-size: 14px; }
   .project {
     margin: 22px 0 2px;
     color: var(--muted);
@@ -803,6 +817,10 @@
 <section id="list-view" class="hidden">
   <header><h1>Conversazioni</h1></header>
   <div id="list-banner" class="banner hidden"></div>
+  <div id="notify-row" class="hidden">
+    <div id="notify-text"></div>
+    <button id="notify-button" class="hidden"></button>
+  </div>
   <main id="list"></main>
 </section>
 
@@ -995,6 +1013,7 @@ async function pair() {
     localStorage.setItem(TOKEN_KEY, data.token);
     elements("pair-code").value = "";
     route();
+    syncNotifications();
   } catch (error) {
     elements("pair-error").textContent = error.message || "Abbinamento non riuscito.";
   } finally {
@@ -1690,6 +1709,124 @@ function resizeComposer() {
   composer.style.height = composer.scrollHeight + "px";
 }
 
+// ---- Notifications ----
+
+// iOS offers Web Push only to pages added to the Home Screen. Zed sends a notification only
+// while this page is not open, and tapping it opens the conversation.
+
+const pushSupported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const notifications = { subscribed: false, busy: false, error: "" };
+
+function isStandalone() {
+  return navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
+}
+
+function base64UrlToBytes(text) {
+  const base64 = text.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((text.length + 3) % 4);
+  return Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+}
+
+function sameServerKey(subscription, serverKey) {
+  const current = subscription.options && subscription.options.applicationServerKey;
+  if (!current) return true;
+  const currentBytes = new Uint8Array(current);
+  return currentBytes.length === serverKey.length && currentBytes.every((byte, index) => byte === serverKey[index]);
+}
+
+async function pushRegistration() {
+  await navigator.serviceWorker.register("/service-worker.js");
+  return navigator.serviceWorker.ready;
+}
+
+function renderNotifications() {
+  const row = elements("notify-row");
+  const text = elements("notify-text");
+  const button = elements("notify-button");
+  let message = "";
+  let action = "";
+  if (!pushSupported) {
+    if (!isStandalone()) message = "Per le notifiche aggiungi questa pagina alla schermata Home.";
+  } else if (Notification.permission === "denied") {
+    message = "Notifiche bloccate: riattivale nelle impostazioni dell'iPhone.";
+  } else if (notifications.subscribed && Notification.permission === "granted") {
+    message = "Notifiche attive.";
+    action = "Disattiva";
+  } else {
+    message = "Ricevi una notifica quando l'agente ha bisogno di te.";
+    action = "Attiva";
+  }
+  if (notifications.error) message = notifications.error;
+  text.textContent = message;
+  button.textContent = action;
+  button.className = action === "Attiva" ? "primary" : "";
+  button.classList.toggle("hidden", !action);
+  button.disabled = notifications.busy;
+  row.classList.toggle("hidden", !message);
+}
+
+// Keeps Zed's copy in step with the browser, for example after pairing again with a new code.
+async function syncNotifications() {
+  if (!pushSupported || !state.token) return renderNotifications();
+  try {
+    const registration = await pushRegistration();
+    const subscription = await registration.pushManager.getSubscription();
+    notifications.subscribed = Boolean(subscription) && Notification.permission === "granted";
+    if (notifications.subscribed) {
+      await request("POST", "/api/push/subscription", subscription.toJSON());
+    }
+  } catch (error) {
+    notifications.subscribed = false;
+  }
+  renderNotifications();
+}
+
+async function enableNotifications() {
+  notifications.busy = true;
+  notifications.error = "";
+  renderNotifications();
+  try {
+    // iOS asks for permission only in direct response to a tap, so this comes first.
+    const permission = await Notification.requestPermission();
+    if (permission !== "granted") return;
+    const registration = await pushRegistration();
+    const key = await request("GET", "/api/push/key");
+    const serverKey = base64UrlToBytes(key.public_key);
+    let subscription = await registration.pushManager.getSubscription();
+    if (subscription && !sameServerKey(subscription, serverKey)) {
+      await subscription.unsubscribe();
+      subscription = null;
+    }
+    if (!subscription) {
+      subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: serverKey });
+    }
+    await request("POST", "/api/push/subscription", subscription.toJSON());
+    notifications.subscribed = true;
+  } catch (error) {
+    notifications.error = (error && error.message) ? "Notifiche non attivate: " + error.message : "Notifiche non attivate.";
+  } finally {
+    notifications.busy = false;
+    renderNotifications();
+  }
+}
+
+async function disableNotifications() {
+  notifications.busy = true;
+  notifications.error = "";
+  renderNotifications();
+  try {
+    await request("DELETE", "/api/push/subscription");
+    const registration = await pushRegistration();
+    const subscription = await registration.pushManager.getSubscription();
+    if (subscription) await subscription.unsubscribe();
+    notifications.subscribed = false;
+  } catch (error) {
+    notifications.error = (error && error.message) ? "Non riesco a disattivarle: " + error.message : "Non riesco a disattivarle.";
+  } finally {
+    notifications.busy = false;
+    renderNotifications();
+  }
+}
+
 // ---- Routing ----
 
 function route() {
@@ -1718,6 +1855,7 @@ function route() {
   if (conversationId === null) {
     show("list-view");
     renderList();
+    renderNotifications();
   } else {
     show("conversation-view");
   }
@@ -1736,6 +1874,10 @@ elements("input-form").addEventListener("submit", (event) => event.preventDefaul
 elements("input-submit-button").addEventListener("click", () => answerInput("submit"));
 elements("input-decline-button").addEventListener("click", () => answerInput("decline"));
 elements("composer").addEventListener("input", resizeComposer);
+elements("notify-button").addEventListener("click", () => {
+  if (notifications.subscribed) disableNotifications();
+  else enableNotifications();
+});
 window.addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) state.loopGeneration += 1;
@@ -1743,6 +1885,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 route();
+syncNotifications();
 </script>
 </body>
 </html>

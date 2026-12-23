@@ -1,5 +1,6 @@
 mod hub;
 mod pairing;
+mod push;
 mod server;
 
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub use hub::{ConversationResponse, EntriesUpdate, Hub, IndexedEntry, ListResponse};
 pub use pairing::{Pairing, PairingError};
+pub use push::{NotificationWatcher, PushDelivery, PushNotification, PushNotifications};
 pub use server::RemoteControlServer;
 
 pub const DEFAULT_PORT: u16 = 47321;
