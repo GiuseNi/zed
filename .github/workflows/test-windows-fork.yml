@@ -1,0 +1,64 @@
+# Test e clippy del fork su Windows, in parallelo, per non compilare in locale.
+name: test-windows-fork
+on:
+  push:
+    branches: [suggerimento-messaggio]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-windows-fork-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Il workspace sta su D: (poco spazio): il target va su C:.
+  CARGO_TARGET_DIR: C:\t
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  test:
+    name: test ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: agent_ui
+            packages: -p agent_ui
+          - name: acp
+            packages: -p acp_thread -p agent_servers
+          - name: settings
+            packages: -p settings -p agent_settings -p settings_ui
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain da rust-toolchain.toml
+        shell: pwsh
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          key: ${{ matrix.name }}
+      - name: Test
+        shell: pwsh
+        run: cargo test --locked --no-fail-fast --lib ${{ matrix.packages }}
+
+  clippy:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain da rust-toolchain.toml
+        shell: pwsh
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Formattazione
+        shell: pwsh
+        run: cargo fmt -p acp_thread -p agent -p agent_servers -p agent_settings -p agent_ui -p settings_content -p settings_ui -- --check
+      - name: Clippy
+        shell: bash
+        run: ./script/clippy --locked -p acp_thread -p agent_servers -p agent_settings -p agent_ui -p settings_content -p settings_ui

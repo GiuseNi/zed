@@ -1,9 +1,9 @@
-# Build di Zed per Windows nel fork: parte a ogni push sul ramo comando-compresso.
+# Build di Zed per Windows nel fork: parte a ogni push sui rami elencati sotto.
 # (workflow_dispatch funziona solo con il file sul ramo predefinito, quindi si usa push.)
 name: build-windows-fork
 on:
   push:
-    branches: [comando-compresso]
+    branches: [comando-compresso, suggerimento-messaggio]
 
 jobs:
   build:
