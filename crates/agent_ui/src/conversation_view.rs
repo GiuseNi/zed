@@ -10996,7 +10996,7 @@ pub(crate) mod tests {
         message_editor.update_in(cx, |editor, window, cx| editor.clear(window, cx));
         assert_eq!(placeholder(cx), "run the tests");
         cx.update(|_, cx| {
-            SettingsStore::update_global(cx, |store, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
                 store.update_user_settings(cx, |settings| {
                     settings.agent.get_or_insert_default().prompt_suggestions = Some(false);
                 });

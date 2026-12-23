@@ -33,8 +33,7 @@ use project::{
     AgentId, AgentServerStore, Project,
     agent_server_store::{AllAgentServersSettings, ResolvedAgentServerCommand},
 };
-use settings::Settings as _;
-use settings::{AgentConfigOptionValue, SettingsStore};
+use settings::{AgentConfigOptionValue, Settings as _, SettingsStore};
 use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
 use task::SpawnInTerminal;
 use util::ResultExt as _;
@@ -418,8 +417,9 @@ impl AcpV2Connection {
                 .url(acp::ElicitationUrlCapabilities::new()),
         );
         let supports_rewind = cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>());
-        let offers_prompt_suggestions =
-            cx.update(|cx| AgentSettings::get_global(cx).prompt_suggestions);
+        let offers_prompt_suggestions = cx.update(|cx| {
+            AgentSettings::try_get(cx).is_some_and(|settings| settings.prompt_suggestions)
+        });
         if supports_rewind || offers_prompt_suggestions {
             capabilities = capabilities.session(
                 acp::ClientSessionCapabilities::new()

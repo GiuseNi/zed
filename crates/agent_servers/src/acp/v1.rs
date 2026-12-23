@@ -37,8 +37,7 @@ use project::agent_server_store::{
 use project::context_server_store::ContextServerConfiguration;
 use project::{AgentId, Project};
 use serde::Deserialize;
-use settings::Settings as _;
-use settings::{AgentConfigOptionValue, SettingsStore};
+use settings::{AgentConfigOptionValue, Settings as _, SettingsStore};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -2640,7 +2639,6 @@ mod tests {
     use super::*;
     use futures::StreamExt as _;
     use project::agent_server_store::AgentServerCommand;
-    use settings::Settings as _;
 
     #[test]
     fn test_auth_error_mapping_retains_sdk_record_and_description() {
