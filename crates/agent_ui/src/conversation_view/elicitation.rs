@@ -407,6 +407,140 @@ impl ElicitationFormSubmission {
     }
 }
 
+/// The form fields of an elicitation, as the remote control phone page draws them.
+pub(crate) fn remote_form_fields(schema: &acp::ElicitationSchema) -> Vec<remote_control::FormField> {
+    let required = schema.required.as_deref().unwrap_or_default();
+    schema
+        .properties
+        .iter()
+        .filter(|(_, property)| acp_thread::is_renderable_elicitation_property(property))
+        .filter_map(|(name, property)| {
+            let is_required = required.iter().any(|required| required == name);
+            let (kind, options, default) = match property {
+                acp::ElicitationPropertySchema::String(schema) => {
+                    let options = single_select_options(schema);
+                    if options.is_empty() {
+                        (
+                            remote_control::FormFieldKind::Text,
+                            Vec::new(),
+                            schema.default.clone().map(serde_json::Value::from),
+                        )
+                    } else {
+                        let default = single_select_default_value(schema, &options)
+                            .or_else(|| {
+                                is_required
+                                    .then(|| options.first().map(|option| option.value.clone()))
+                                    .flatten()
+                            })
+                            .map(serde_json::Value::from);
+                        (remote_control::FormFieldKind::SingleSelect, options, default)
+                    }
+                }
+                acp::ElicitationPropertySchema::Number(schema) => (
+                    remote_control::FormFieldKind::Number,
+                    Vec::new(),
+                    schema.default.map(|default| serde_json::Value::from(default.to_string())),
+                ),
+                acp::ElicitationPropertySchema::Integer(schema) => (
+                    remote_control::FormFieldKind::Integer,
+                    Vec::new(),
+                    schema.default.map(|default| serde_json::Value::from(default.to_string())),
+                ),
+                acp::ElicitationPropertySchema::Boolean(schema) => (
+                    remote_control::FormFieldKind::Boolean,
+                    Vec::new(),
+                    Some(serde_json::Value::from(schema.default.unwrap_or(false))),
+                ),
+                acp::ElicitationPropertySchema::Array(schema) => (
+                    remote_control::FormFieldKind::MultiSelect,
+                    multi_select_options(schema),
+                    multi_select_default_value(schema).map(serde_json::Value::from),
+                ),
+                _ => return None,
+            };
+            Some(remote_control::FormField {
+                name: name.clone(),
+                title: property_title(name, property).to_string(),
+                description: property_description(property).map(|description| description.to_string()),
+                kind,
+                required: is_required,
+                options: options
+                    .into_iter()
+                    .map(|option| remote_control::FormOption {
+                        value: option.value,
+                        label: option.label.to_string(),
+                        description: option.description.map(|description| description.to_string()),
+                    })
+                    .collect(),
+                default,
+            })
+        })
+        .collect()
+}
+
+/// Builds a submission from the values the phone sent, so it goes through the same
+/// validation as the desktop form. Values of the wrong type count as empty.
+pub(crate) fn remote_form_submission(
+    schema: &acp::ElicitationSchema,
+    v1_string_patterns: BTreeMap<String, String>,
+    values: &serde_json::Map<String, serde_json::Value>,
+) -> ElicitationFormSubmission {
+    let text = |name: &str| {
+        values
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let fields = schema
+        .properties
+        .iter()
+        .filter(|(_, property)| acp_thread::is_renderable_elicitation_property(property))
+        .filter_map(|(name, property)| {
+            let value = match property {
+                acp::ElicitationPropertySchema::String(schema) => {
+                    if single_select_options(schema).is_empty() {
+                        ElicitationFieldValue::Text(text(name))
+                    } else {
+                        ElicitationFieldValue::SingleSelect {
+                            value: values
+                                .get(name)
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string),
+                        }
+                    }
+                }
+                acp::ElicitationPropertySchema::Number(_)
+                | acp::ElicitationPropertySchema::Integer(_) => {
+                    ElicitationFieldValue::Text(text(name))
+                }
+                acp::ElicitationPropertySchema::Boolean(_) => ElicitationFieldValue::Boolean(
+                    values
+                        .get(name)
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                ),
+                acp::ElicitationPropertySchema::Array(_) => ElicitationFieldValue::MultiSelect(
+                    values
+                        .get(name)
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                ),
+                _ => return None,
+            };
+            Some((name.clone(), value))
+        })
+        .collect();
+    ElicitationFormSubmission {
+        fields,
+        v1_string_patterns: Arc::new(v1_string_patterns),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

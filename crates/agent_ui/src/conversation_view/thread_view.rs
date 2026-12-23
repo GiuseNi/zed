@@ -4182,6 +4182,173 @@ impl ThreadView {
         Some(())
     }
 
+    /// The permission request the remote control may show for this conversation: its id, the
+    /// tool call it is about (if any), and whether "allow" is blocked the same way the
+    /// desktop buttons are.
+    pub(crate) fn remote_pending_permission(
+        &self,
+        cx: &App,
+    ) -> Option<(PermissionRequestId, Option<acp_v2::ToolCallId>, bool)> {
+        let session_id = self.thread.read(cx).session_id().clone();
+        let (_, request) = self
+            .conversation
+            .read(cx)
+            .pending_permission_request(&session_id, cx)?;
+        let tool_call_id = request.legacy_tool_call_id().cloned();
+        let allow_blocked = tool_call_id.as_ref().is_some_and(|tool_call_id| {
+            self.thread.read(cx).entries().iter().any(|entry| {
+                matches!(
+                    entry,
+                    AgentThreadEntry::ToolCall(call)
+                        if &call.id == tool_call_id && self.sandbox_confusables_block_allow(call, cx)
+                )
+            })
+        });
+        Some((request.id, tool_call_id, allow_blocked))
+    }
+
+    pub(crate) fn remote_resolve_permission(
+        &mut self,
+        request_id: PermissionRequestId,
+        allow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let session_id = self.thread.read(cx).session_id().clone();
+        let Some((request_session_id, pending_id)) = self
+            .conversation
+            .read(cx)
+            .pending_permission_request(&session_id, cx)
+            .map(|(request_session_id, request)| (request_session_id, request.id))
+        else {
+            return Err("La richiesta è già stata gestita.".to_string());
+        };
+        if pending_id != request_id {
+            return Err("La richiesta è già stata gestita.".to_string());
+        }
+        let allow_blocked = self
+            .remote_pending_permission(cx)
+            .is_some_and(|(_, _, allow_blocked)| allow_blocked);
+        if allow && allow_blocked {
+            return Err("Approva dal PC: la richiesta contiene caratteri sospetti.".to_string());
+        }
+        self.authorize_with_granularity(request_session_id, request_id, allow, window, cx)
+            .ok_or_else(|| "Zed non ha accettato la risposta.".to_string())
+    }
+
+    /// Sends a message typed on the phone. It never touches the desktop draft: while the agent
+    /// works the message is queued, as the desktop does for a message sent mid-turn.
+    pub(crate) fn remote_send_message(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.is_loading_contents {
+            return Err("Zed sta ancora inviando il messaggio precedente, riprova.".to_string());
+        }
+        let content: Vec<acp_v2::ContentBlock> = vec![text.as_str().into()];
+        cx.emit(AcpThreadViewEvent::Interacted);
+        if self.thread.read(cx).status() == ThreadStatus::Generating {
+            self.add_to_queue(content, Vec::new(), window, cx);
+            return Ok(());
+        }
+        self.thread_error.take();
+        self.thread_feedback.clear();
+        self.message_queue.resume();
+        if self.should_be_following {
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    workspace.follow(CollaboratorId::Agent, window, cx);
+                })
+                .ok();
+        }
+        self.send_content(Task::ready(Ok(Some((content, Vec::new())))), false, window, cx);
+        Ok(())
+    }
+
+    /// The oldest question from the agent that still waits for an answer.
+    pub(crate) fn remote_pending_input(&self, cx: &App) -> Option<remote_control::InputRequest> {
+        let thread = self.thread.read(cx);
+        thread.entries().iter().find_map(|entry| {
+            let AgentThreadEntry::Elicitation(id) = entry else {
+                return None;
+            };
+            let (_, elicitation) = thread.elicitation(id)?;
+            if !matches!(elicitation.status, ElicitationStatus::Pending { .. }) {
+                return None;
+            }
+            let (fields, url) = match &elicitation.request.mode {
+                acp_v2::ElicitationMode::Form(mode) => (
+                    super::elicitation::remote_form_fields(&mode.requested_schema),
+                    None,
+                ),
+                acp_v2::ElicitationMode::Url(mode) => (Vec::new(), Some(mode.url.clone())),
+                _ => return None,
+            };
+            Some(remote_control::InputRequest {
+                id: id.0.to_string(),
+                message: elicitation.request.message.clone(),
+                fields,
+                url,
+            })
+        })
+    }
+
+    pub(crate) fn remote_answer_input(
+        &mut self,
+        input_id: &str,
+        answer: remote_control::InputAnswer,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let elicitation_id = ElicitationEntryId(input_id.into());
+        let response = {
+            let thread = self.thread.read(cx);
+            let Some((_, elicitation)) = thread.elicitation(&elicitation_id) else {
+                return Err("La richiesta non esiste più.".to_string());
+            };
+            if !matches!(elicitation.status, ElicitationStatus::Pending { .. }) {
+                return Err("La richiesta è già stata gestita.".to_string());
+            }
+            match answer {
+                remote_control::InputAnswer::Decline => {
+                    acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Decline)
+                }
+                remote_control::InputAnswer::Cancel => {
+                    acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Cancel)
+                }
+                remote_control::InputAnswer::Submit(values) => match &elicitation.request.mode {
+                    acp_v2::ElicitationMode::Form(mode) => {
+                        let submission = super::elicitation::remote_form_submission(
+                            &mode.requested_schema,
+                            elicitation.v1_string_patterns.clone(),
+                            &values,
+                        );
+                        let content = submission
+                            .validate(&mode.requested_schema)
+                            .map_err(|errors| {
+                                let mut messages: Vec<String> =
+                                    errors.into_values().map(|error| error.to_string()).collect();
+                                messages.sort();
+                                messages.join("\n")
+                            })?;
+                        acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
+                            acp_v2::ElicitationAcceptAction::new().content(content),
+                        ))
+                    }
+                    acp_v2::ElicitationMode::Url(_) => {
+                        acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
+                            acp_v2::ElicitationAcceptAction::new(),
+                        ))
+                    }
+                    _ => return Err("Questo tipo di richiesta va gestito dal PC.".to_string()),
+                },
+            }
+        };
+        self.respond_to_elicitation(elicitation_id, response, cx);
+        Ok(())
+    }
+
     // edits
 
     pub fn keep_all(&mut self, _: &KeepAll, _window: &mut Window, cx: &mut Context<Self>) {

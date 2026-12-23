@@ -18,6 +18,7 @@ mod model_search;
 mod model_selector;
 mod model_selector_popover;
 mod profile_selector;
+mod remote_control_bridge;
 mod system_notifications;
 pub mod terminal_thread_metadata_store;
 #[cfg(any(test, feature = "test-support"))]
@@ -682,6 +683,9 @@ pub fn init(
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
+    if !is_eval {
+        remote_control_bridge::init(cx);
+    }
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(
