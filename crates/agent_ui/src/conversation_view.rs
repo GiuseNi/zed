@@ -23408,7 +23408,8 @@ pub(crate) mod tests {
                             format!("Tool {index}"),
                         )
                         .kind(acp_v1::ToolKind::Other)
-                        .status(acp_v1::ToolCallStatus::Completed),
+                        // Finished calls collapse into one row, which would not fill the list.
+                        .status(acp_v1::ToolCallStatus::Pending),
                     ),
                     cx,
                 )?;
