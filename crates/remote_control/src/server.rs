@@ -26,6 +26,7 @@ const BIND_RETRY_DELAY: Duration = Duration::from_millis(200);
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
 const ICON_SVG: &str = include_str!("../web/icon.svg");
+const FIGTREE_WOFF2: &[u8] = include_bytes!("../web/figtree.woff2");
 
 /// The HTTP server. It listens on loopback only: `tailscale serve` is the only way in from
 /// other devices. Dropping it stops accepting connections within [`ACCEPT_POLL_INTERVAL`].
@@ -137,7 +138,11 @@ struct Reply {
 }
 
 fn respond(request: Request, reply: Reply) {
-    let mut response = Response::from_data(reply.body).with_status_code(reply.status);
+    // Bodies are always fully in memory, so send Content-Length instead of letting
+    // tiny_http switch to chunked encoding for anything over 32 KiB (like the page).
+    let mut response = Response::from_data(reply.body)
+        .with_status_code(reply.status)
+        .with_chunked_threshold(usize::MAX);
     let mut headers = vec![
         ("Content-Type", reply.content_type.to_string()),
         ("X-Content-Type-Options", "nosniff".to_string()),
@@ -167,12 +172,17 @@ fn route(request: &mut Request, context: &ServerContext) -> Reply {
 
     match (&method, path) {
         (Method::Get, "/" | "/index.html") => {
-            return static_asset(request, INDEX_HTML, "text/html; charset=utf-8");
+            return static_asset(request, INDEX_HTML.as_bytes(), "text/html; charset=utf-8");
         }
         (Method::Get, "/manifest.webmanifest") => {
-            return static_asset(request, MANIFEST, "application/manifest+json");
+            return static_asset(request, MANIFEST.as_bytes(), "application/manifest+json");
         }
-        (Method::Get, "/icon.svg") => return static_asset(request, ICON_SVG, "image/svg+xml"),
+        (Method::Get, "/icon.svg") => {
+            return static_asset(request, ICON_SVG.as_bytes(), "image/svg+xml");
+        }
+        (Method::Get, "/figtree.woff2") => {
+            return static_asset(request, FIGTREE_WOFF2, "font/woff2");
+        }
         (Method::Post, "/api/pair") => return pair(request, context),
         _ => {}
     }
@@ -463,8 +473,8 @@ fn read_json<T: serde::de::DeserializeOwned>(request: &mut Request) -> Result<T,
     serde_json::from_slice(&body).map_err(|_| error_reply(400, "Richiesta non valida."))
 }
 
-fn static_asset(request: &Request, content: &'static str, content_type: &'static str) -> Reply {
-    let digest = Sha256::digest(content.as_bytes());
+fn static_asset(request: &Request, content: &'static [u8], content_type: &'static str) -> Reply {
+    let digest = Sha256::digest(content);
     let tag: String = digest
         .iter()
         .take(8)
@@ -493,7 +503,7 @@ fn static_asset(request: &Request, content: &'static str, content_type: &'static
         body: if not_modified {
             Vec::new()
         } else {
-            content.as_bytes().to_vec()
+            content.to_vec()
         },
         headers,
     }
