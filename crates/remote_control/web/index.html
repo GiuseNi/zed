@@ -827,6 +827,16 @@
         <button class="success" id="allow-button">Consenti</button>
       </div>
     </div>
+    <div id="input-request" class="sheet hidden">
+      <div class="sheet-title input-title">L'agente chiede una risposta</div>
+      <div class="input-message" id="input-message"></div>
+      <form id="input-form"></form>
+      <div class="input-error" id="input-error"></div>
+      <div class="buttons">
+        <button class="danger" id="input-decline-button">Rifiuta</button>
+        <button class="primary" id="input-submit-button">Invia</button>
+      </div>
+    </div>
     <div id="composer-error"></div>
     <footer>
       <textarea id="composer" rows="1" placeholder="Scrivi all'agente…"></textarea>
@@ -844,6 +854,7 @@ const STATUS_LABELS = {
   idle: "In attesa",
   working: "Al lavoro",
   waiting_for_permission: "Chiede un permesso",
+  waiting_for_input: "Attende una risposta",
   error: "Errore",
 };
 const TOOL_STATUS_LABELS = {
@@ -876,6 +887,7 @@ const state = {
   total: 0,
   summary: null,
   expandedGroups: new Set(),
+  renderedInputId: null,
   loopGeneration: 0,
 };
 
@@ -1141,9 +1153,407 @@ function entryElement(entry) {
   if (entry.kind === "tool") return toolRow(entry);
   const element = document.createElement("div");
   element.className = "entry " + entry.kind + (entry.thought ? " thought" : "");
-  element.textContent = entry.thought && !entry.text ? "Ragionamento…" : entry.text;
+  if (entry.thought && !entry.text) {
+    element.textContent = "Ragionamento…";
+  } else if (entry.kind === "user" || entry.kind === "assistant") {
+    element.classList.add("markdown");
+    element.appendChild(renderMarkdown(entry.text));
+  } else {
+    element.textContent = entry.text;
+  }
   return element;
 }
+
+// ---- Markdown ----
+// A small renderer for what agents write: it builds DOM nodes and never parses HTML, so
+// nothing in a conversation can run code in this page.
+
+function renderMarkdown(text) {
+  const fragment = document.createDocumentFragment();
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  let index = 0;
+  let paragraph = [];
+
+  const flushParagraph = () => {
+    if (paragraph.length === 0) return;
+    const element = document.createElement("p");
+    paragraph.forEach((line, lineIndex) => {
+      if (lineIndex > 0) element.appendChild(document.createElement("br"));
+      appendInline(element, line);
+    });
+    fragment.appendChild(element);
+    paragraph = [];
+  };
+
+  while (index < lines.length) {
+    const line = lines[index];
+    const fence = line.match(/^\s*(```+|~~~+)\s*([\w+#.-]*)/);
+    if (fence) {
+      flushParagraph();
+      const marker = fence[1];
+      const code = [];
+      index += 1;
+      while (index < lines.length && !lines[index].trim().startsWith(marker)) {
+        code.push(lines[index]);
+        index += 1;
+      }
+      index += 1;
+      const pre = document.createElement("pre");
+      const element = document.createElement("code");
+      element.textContent = code.join("\n");
+      pre.appendChild(element);
+      fragment.appendChild(pre);
+      continue;
+    }
+    if (!line.trim()) {
+      flushParagraph();
+      index += 1;
+      continue;
+    }
+    const heading = line.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if (heading) {
+      flushParagraph();
+      const element = document.createElement("h" + heading[1].length);
+      appendInline(element, heading[2]);
+      fragment.appendChild(element);
+      index += 1;
+      continue;
+    }
+    if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      flushParagraph();
+      fragment.appendChild(document.createElement("hr"));
+      index += 1;
+      continue;
+    }
+    if (isTableStart(lines, index)) {
+      flushParagraph();
+      index = appendTable(fragment, lines, index);
+      continue;
+    }
+    if (/^\s{0,3}>/.test(line)) {
+      flushParagraph();
+      const quoted = [];
+      while (index < lines.length && /^\s{0,3}>/.test(lines[index])) {
+        quoted.push(lines[index].replace(/^\s{0,3}>\s?/, ""));
+        index += 1;
+      }
+      const element = document.createElement("blockquote");
+      element.appendChild(renderMarkdown(quoted.join("\n")));
+      fragment.appendChild(element);
+      continue;
+    }
+    if (listItemMatch(line)) {
+      flushParagraph();
+      index = appendList(fragment, lines, index);
+      continue;
+    }
+    paragraph.push(line.trim());
+    index += 1;
+  }
+  flushParagraph();
+  return fragment;
+}
+
+function listItemMatch(line) {
+  return line.match(/^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/);
+}
+
+// Nested items become nested lists by indentation; any other line continues the item above.
+function appendList(parent, lines, start) {
+  let index = start;
+  const first = listItemMatch(lines[index]);
+  const baseIndent = first[1].length;
+  const ordered = /\d/.test(first[2]);
+  const list = document.createElement(ordered ? "ol" : "ul");
+  if (ordered) {
+    const number = parseInt(first[2], 10);
+    if (number !== 1) list.start = number;
+  }
+  let item = null;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line.trim()) {
+      const next = lines[index + 1];
+      if (next !== undefined && listItemMatch(next) && listItemMatch(next)[1].length >= baseIndent) {
+        index += 1;
+        continue;
+      }
+      break;
+    }
+    const match = listItemMatch(line);
+    if (match && match[1].length > baseIndent && item) {
+      index = appendList(item, lines, index);
+      continue;
+    }
+    if (match && match[1].length === baseIndent && /\d/.test(match[2]) === ordered) {
+      item = document.createElement("li");
+      const checkbox = match[3].match(/^\[([ xX])\]\s+(.*)$/);
+      if (checkbox) {
+        appendInline(item, (checkbox[1] === " " ? "☐ " : "☑ ") + checkbox[2]);
+      } else {
+        appendInline(item, match[3]);
+      }
+      list.appendChild(item);
+      index += 1;
+      continue;
+    }
+    if (match || !item || /^\s{0,3}(#{1,6}\s|```|~~~|>)/.test(line)) break;
+    item.appendChild(document.createElement("br"));
+    appendInline(item, line.trim());
+    index += 1;
+  }
+  parent.appendChild(list);
+  return index;
+}
+
+function tableCells(line) {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+  return trimmed.split(/(?<!\\)\|/).map((cell) => cell.trim().replace(/\\\|/g, "|"));
+}
+
+function isTableStart(lines, index) {
+  const header = lines[index];
+  const separator = lines[index + 1];
+  if (!header || !separator || !header.includes("|")) return false;
+  return /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(separator);
+}
+
+function appendTable(parent, lines, start) {
+  const headers = tableCells(lines[start]);
+  const alignments = tableCells(lines[start + 1]).map((cell) =>
+    cell.startsWith(":") && cell.endsWith(":") ? "center" : cell.endsWith(":") ? "right" : ""
+  );
+  const table = document.createElement("table");
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  headers.forEach((text, column) => {
+    const cell = document.createElement("th");
+    if (alignments[column]) cell.style.textAlign = alignments[column];
+    appendInline(cell, text);
+    headRow.appendChild(cell);
+  });
+  head.appendChild(headRow);
+  table.appendChild(head);
+  const body = document.createElement("tbody");
+  let index = start + 2;
+  while (index < lines.length && lines[index].includes("|") && lines[index].trim()) {
+    const row = document.createElement("tr");
+    const cells = tableCells(lines[index]);
+    headers.forEach((_, column) => {
+      const cell = document.createElement("td");
+      if (alignments[column]) cell.style.textAlign = alignments[column];
+      appendInline(cell, cells[column] || "");
+      row.appendChild(cell);
+    });
+    body.appendChild(row);
+    index += 1;
+  }
+  table.appendChild(body);
+  const wrapper = document.createElement("div");
+  wrapper.className = "table-scroll";
+  wrapper.appendChild(table);
+  parent.appendChild(wrapper);
+  return index;
+}
+
+const INLINE_PATTERN = /(`+)([\s\S]*?[^`])\1(?!`)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^\s*](?:[\s\S]*?[^\s*])?)\*|(?<![\w])_([^\s_](?:[\s\S]*?[^\s_])?)_(?![\w])|\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"]*")?\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])|\\([\\`*_{}\[\]()#+\-.!|~>])/g;
+
+function appendInline(parent, text) {
+  let last = 0;
+  INLINE_PATTERN.lastIndex = 0;
+  for (const match of text.matchAll(INLINE_PATTERN)) {
+    if (match.index > last) parent.appendChild(document.createTextNode(text.slice(last, match.index)));
+    last = match.index + match[0].length;
+    if (match[2] !== undefined) {
+      const element = document.createElement("code");
+      element.textContent = match[2].replace(/^ (.*) $/, "$1");
+      parent.appendChild(element);
+    } else if (match[3] !== undefined || match[4] !== undefined) {
+      const element = document.createElement("strong");
+      appendInline(element, match[3] !== undefined ? match[3] : match[4]);
+      parent.appendChild(element);
+    } else if (match[5] !== undefined) {
+      const element = document.createElement("del");
+      appendInline(element, match[5]);
+      parent.appendChild(element);
+    } else if (match[6] !== undefined || match[7] !== undefined) {
+      const element = document.createElement("em");
+      appendInline(element, match[6] !== undefined ? match[6] : match[7]);
+      parent.appendChild(element);
+    } else if (match[8] !== undefined) {
+      parent.appendChild(linkElement(match[9], match[8]));
+    } else if (match[10] !== undefined) {
+      parent.appendChild(linkElement(match[10], match[10]));
+    } else {
+      parent.appendChild(document.createTextNode(match[11]));
+    }
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+
+// Only web links become clickable: other schemes (javascript:, file:, ...) stay plain text.
+function linkElement(href, label) {
+  if (!/^https?:\/\//i.test(href)) {
+    const span = document.createElement("span");
+    appendInline(span, label);
+    return span;
+  }
+  const link = document.createElement("a");
+  link.href = href;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  if (label === href) link.textContent = label;
+  else appendInline(link, label);
+  return link;
+}
+
+// ---- Questions from the agent ----
+// The form is rebuilt only when a different question arrives, so polling never wipes
+// what the user is typing.
+
+const FIELD_ID_PREFIX = "input-field-";
+
+function renderInput(input) {
+  const panel = elements("input-request");
+  panel.classList.toggle("hidden", !input);
+  if (!input) {
+    state.renderedInputId = null;
+    return;
+  }
+  if (state.renderedInputId === input.id) return;
+  state.renderedInputId = input.id;
+  elements("input-message").textContent = input.message;
+  elements("input-error").textContent = "";
+  const form = elements("input-form");
+  const fragment = document.createDocumentFragment();
+  if (input.url) {
+    const link = document.createElement("a");
+    link.href = /^https?:\/\//i.test(input.url) ? input.url : "#";
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = input.url;
+    fragment.appendChild(link);
+  }
+  input.fields.forEach((field, fieldIndex) => fragment.appendChild(fieldElement(field, fieldIndex)));
+  form.replaceChildren(fragment);
+  elements("input-submit-button").textContent = input.url ? "Fatto" : "Invia";
+  elements("input-submit-button").disabled = false;
+  elements("input-decline-button").disabled = false;
+}
+
+function fieldElement(field, fieldIndex) {
+  const id = FIELD_ID_PREFIX + fieldIndex;
+  const title = field.title + (field.required ? "" : " (facoltativo)");
+  if (field.kind === "single_select" || field.kind === "multi_select" || field.kind === "boolean") {
+    const fieldset = document.createElement("fieldset");
+    fieldset.dataset.name = field.name;
+    const legend = document.createElement("legend");
+    legend.textContent = title;
+    fieldset.appendChild(legend);
+    if (field.description) fieldset.appendChild(descriptionElement(field.description));
+    if (field.kind === "boolean") {
+      fieldset.appendChild(choiceElement("checkbox", id, "true", "Sì", null, field.default === true));
+    } else {
+      const multiple = field.kind === "multi_select";
+      const selected = multiple ? (Array.isArray(field.default) ? field.default : []) : [field.default];
+      field.options.forEach((option, optionIndex) => {
+        fieldset.appendChild(choiceElement(
+          multiple ? "checkbox" : "radio",
+          id + (multiple ? "-" + optionIndex : ""),
+          option.value,
+          option.label,
+          option.description,
+          selected.includes(option.value),
+        ));
+      });
+    }
+    return fieldset;
+  }
+  const label = document.createElement("label");
+  label.dataset.name = field.name;
+  label.append(document.createTextNode(title));
+  if (field.description) label.appendChild(descriptionElement(field.description));
+  const control = document.createElement(field.kind === "text" ? "textarea" : "input");
+  if (field.kind === "text") control.rows = 2;
+  else control.inputMode = field.kind === "integer" ? "numeric" : "decimal";
+  control.id = id;
+  if (typeof field.default === "string") control.value = field.default;
+  label.appendChild(control);
+  return label;
+}
+
+function descriptionElement(text) {
+  const element = document.createElement("div");
+  element.className = "field-description";
+  element.textContent = text;
+  return element;
+}
+
+function choiceElement(type, name, value, label, description, checked) {
+  const choice = document.createElement("label");
+  choice.className = "choice";
+  const control = document.createElement("input");
+  control.type = type;
+  control.name = name;
+  control.value = value;
+  control.checked = checked;
+  const text = document.createElement("span");
+  const title = document.createElement("span");
+  title.className = "choice-title";
+  title.textContent = label;
+  text.appendChild(title);
+  if (description) {
+    const detail = document.createElement("span");
+    detail.className = "choice-description";
+    detail.textContent = description;
+    text.appendChild(detail);
+  }
+  choice.append(control, text);
+  return choice;
+}
+
+function collectInputValues(input) {
+  const form = elements("input-form");
+  const values = {};
+  input.fields.forEach((field, fieldIndex) => {
+    const id = FIELD_ID_PREFIX + fieldIndex;
+    if (field.kind === "boolean") {
+      const box = form.querySelector('input[name="' + id + '"]');
+      values[field.name] = Boolean(box && box.checked);
+    } else if (field.kind === "single_select") {
+      const chosen = form.querySelector('input[name="' + id + '"]:checked');
+      if (chosen) values[field.name] = chosen.value;
+    } else if (field.kind === "multi_select") {
+      values[field.name] = [...form.querySelectorAll('input[name^="' + id + '-"]:checked')]
+        .map((box) => box.value);
+    } else {
+      const control = document.getElementById(id);
+      values[field.name] = control ? control.value : "";
+    }
+  });
+  return values;
+}
+
+async function answerInput(action) {
+  const input = state.summary && state.summary.input;
+  if (!input) return;
+  const body = { input_id: input.id, action };
+  if (action === "submit" && !input.url) body.values = collectInputValues(input);
+  elements("input-submit-button").disabled = true;
+  elements("input-decline-button").disabled = true;
+  elements("input-error").textContent = "";
+  try {
+    await request("POST", conversationPath() + "/input", body);
+  } catch (error) {
+    elements("input-error").textContent = error.message;
+    elements("input-submit-button").disabled = false;
+    elements("input-decline-button").disabled = false;
+  }
+}
+
+
 
 function renderConversation() {
   const summary = state.summary;
@@ -1183,7 +1593,9 @@ function renderConversation() {
   }
   elements("entry-list").replaceChildren(fragment);
   renderPermission(summary.permission);
-  const working = summary.status === "working" || summary.status === "waiting_for_permission";
+  renderInput(summary.input);
+  const working = summary.status === "working" || summary.status === "waiting_for_permission" ||
+    summary.status === "waiting_for_input";
   elements("stop-button").classList.toggle("hidden", !working);
 }
 
@@ -1299,6 +1711,8 @@ function route() {
     elements("entry-list").replaceChildren();
     elements("composer-error").textContent = "";
     elements("permission").classList.add("hidden");
+    elements("input-request").classList.add("hidden");
+    state.renderedInputId = null;
     elements("conversation-title").textContent = "";
   }
   if (conversationId === null) {
@@ -1318,6 +1732,9 @@ elements("allow-button").addEventListener("click", () => resolvePermission(true)
 elements("reject-button").addEventListener("click", () => resolvePermission(false));
 elements("send-button").addEventListener("click", sendMessage);
 elements("stop-button").addEventListener("click", stop);
+elements("input-form").addEventListener("submit", (event) => event.preventDefault());
+elements("input-submit-button").addEventListener("click", () => answerInput("submit"));
+elements("input-decline-button").addEventListener("click", () => answerInput("decline"));
 elements("composer").addEventListener("input", resizeComposer);
 window.addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {
