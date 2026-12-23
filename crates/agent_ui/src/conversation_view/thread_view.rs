@@ -1255,6 +1255,7 @@ impl ThreadView {
                     editor.set_source_message(blocks, window, cx);
                 }
             }
+            editor.set_prompt_suggestion(thread.read(cx).prompt_suggestion().cloned(), window, cx);
             editor
         });
 

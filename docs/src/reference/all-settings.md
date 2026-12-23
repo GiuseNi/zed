@@ -7108,6 +7108,7 @@ See [Agent Panel](#agent-panel) for width, flexible sizing, and Threads Sidebar 
 | `thinking_display`                     | `"auto"`                                        | Thinking-block presentation: `"auto"`, `"preview"`, `"always_expanded"`, or `"always_collapsed"`.                 |
 | `cancel_generation_on_terminal_stop`   | `true`                                          | Cancel generation when clicking the terminal tool's Stop button.                                                  |
 | `use_modifier_to_send`                 | `false`                                         | Require the platform's primary modifier with Enter to send messages.                                              |
+| `prompt_suggestions`                   | `true`                                          | Show the next prompt suggested by an external agent in the empty message editor.                                  |
 | `message_editor_min_lines`             | `4`                                             | Minimum message-editor height in lines.                                                                           |
 | `show_turn_stats`                      | `false`                                         | Show generation time and completed-turn duration.                                                                 |
 | `show_merge_conflict_indicator`        | `true`                                          | Show the status-bar merge-conflict indicator for agent-assisted resolution.                                       |

@@ -182,6 +182,7 @@ pub enum InboundSessionUpdate {
     Terminal(DecodedTerminalUpdate),
     SessionInfo(acp_v2::SessionInfoUpdate),
     AvailableCommands(acp_v2::AvailableCommandsUpdate),
+    PromptSuggestions(acp_v2::PromptSuggestionsUpdate),
     ConfigOptions(acp_v2::ConfigOptionUpdate),
     Usage(acp_v2::UsageUpdate),
     State(acp_v2::StateUpdate),
@@ -270,6 +271,9 @@ impl TryFrom<acp_v2::UpdateSessionNotification> for InboundSessionNotification {
             }
             acp_v2::SessionUpdate::AvailableCommandsUpdate(update) => {
                 InboundSessionUpdate::AvailableCommands(update)
+            }
+            acp_v2::SessionUpdate::PromptSuggestionsUpdate(update) => {
+                InboundSessionUpdate::PromptSuggestions(update)
             }
             acp_v2::SessionUpdate::ConfigOptionUpdate(update) => {
                 InboundSessionUpdate::ConfigOptions(update)
@@ -367,6 +371,16 @@ impl InboundSessionNotification {
                 thread.update_available_commands(update.available_commands, cx);
                 Ok(())
             }
+            InboundSessionUpdate::PromptSuggestions(update) => {
+                thread.update_prompt_suggestions(
+                    update
+                        .suggestions
+                        .into_iter()
+                        .map(|suggestion| suggestion.prompt),
+                    cx,
+                );
+                Ok(())
+            }
             InboundSessionUpdate::ConfigOptions(update) => {
                 cx.emit(acp_thread::AcpThreadEvent::ConfigOptionsUpdated(
                     update.config_options,
@@ -422,6 +436,24 @@ mod tests {
         )
         .try_into()
         .expect("supported notification")
+    }
+
+    #[test]
+    fn prompt_suggestions_are_supported() {
+        let notification =
+            InboundSessionNotification::try_from(acp_v2::UpdateSessionNotification::new(
+                "session",
+                acp_v2::SessionUpdate::PromptSuggestionsUpdate(
+                    acp_v2::PromptSuggestionsUpdate::new(vec![acp_v2::PromptSuggestion::new(
+                        vec!["run the tests".into()],
+                    )]),
+                ),
+            ))
+            .expect("supported notification");
+        assert!(matches!(
+            notification.update,
+            InboundSessionUpdate::PromptSuggestions(_)
+        ));
     }
 
     #[test]

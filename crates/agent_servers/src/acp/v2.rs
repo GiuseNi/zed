@@ -19,6 +19,7 @@ use agent_client_protocol::{
     v2::schema as acp,
     v2::{ConnectionTo as V2ConnectionTo, InitializeOutcome, PreparedRequest},
 };
+use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
 use collections::HashMap;
 use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
@@ -32,6 +33,7 @@ use project::{
     AgentId, AgentServerStore, Project,
     agent_server_store::{AllAgentServersSettings, ResolvedAgentServerCommand},
 };
+use settings::Settings as _;
 use settings::{AgentConfigOptionValue, SettingsStore};
 use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
 use task::SpawnInTerminal;
@@ -415,9 +417,16 @@ impl AcpV2Connection {
                 .form(acp::ElicitationFormCapabilities::new())
                 .url(acp::ElicitationUrlCapabilities::new()),
         );
-        if cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()) {
+        let supports_rewind = cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>());
+        let offers_prompt_suggestions =
+            cx.update(|cx| AgentSettings::get_global(cx).prompt_suggestions);
+        if supports_rewind || offers_prompt_suggestions {
             capabilities = capabilities.session(
-                acp::ClientSessionCapabilities::new().rewind(acp::SessionRewindCapabilities::new()),
+                acp::ClientSessionCapabilities::new()
+                    .rewind(supports_rewind.then(acp::SessionRewindCapabilities::new))
+                    .prompt_suggestions(
+                        offers_prompt_suggestions.then(acp::PromptSuggestionsCapabilities::new),
+                    ),
             );
         }
         if supports_terminal_auth {

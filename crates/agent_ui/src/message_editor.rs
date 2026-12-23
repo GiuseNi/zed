@@ -1,7 +1,7 @@
 use crate::DEFAULT_THREAD_TITLE;
 use crate::SendImmediately;
 use crate::{
-    ChatWithFollow,
+    AcceptPromptSuggestion, ChatWithFollow,
     completion_provider::{
         AgentContextSelection, AvailableCommand, AvailableSkill, PromptCompletionProvider,
         PromptLocalCommand, SlashCommandCompletion,
@@ -36,11 +36,11 @@ use project::{
     Worktree,
 };
 use rope::Point;
-use settings::Settings;
+use settings::{Settings, SettingsStore};
 use std::{cmp::min, fmt::Write, ops::Range, rc::Rc, sync::Arc};
 use text::LineEnding;
 use theme_settings::ThemeSettings;
-use ui::{ContextMenu, prelude::*};
+use ui::{ContextMenu, KeyBinding, Tooltip, prelude::*};
 use util::paths::PathStyle;
 use util::{ResultExt, debug_panic};
 use workspace::{CollaboratorId, Workspace};
@@ -155,6 +155,8 @@ pub struct MessageEditor {
     session_capabilities: SharedSessionCapabilities,
     completion_provider: Rc<PromptCompletionProvider>,
     agent_id: AgentId,
+    placeholder: SharedString,
+    prompt_suggestion: Option<Arc<[acp_v2::ContentBlock]>>,
     _subscriptions: Vec<Subscription>,
     _parse_slash_command_task: Task<()>,
 }
@@ -676,6 +678,14 @@ impl MessageEditor {
             }
         }));
 
+        subscriptions.push(
+            cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
+                if this.prompt_suggestion.is_some() {
+                    this.refresh_placeholder(window, cx);
+                }
+            }),
+        );
+
         if let Some(language_registry) = language_registry {
             let editor = editor.clone();
             cx.spawn(async move |_, cx| {
@@ -699,6 +709,8 @@ impl MessageEditor {
             session_capabilities,
             completion_provider,
             agent_id,
+            placeholder: placeholder.to_string().into(),
+            prompt_suggestion: None,
             _subscriptions: subscriptions,
             _parse_slash_command_task: Task::ready(()),
         }
@@ -2058,9 +2070,85 @@ impl MessageEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.placeholder = placeholder.to_string().into();
+        self.refresh_placeholder(window, cx);
+    }
+
+    pub fn set_prompt_suggestion(
+        &mut self,
+        suggestion: Option<Arc<[acp_v2::ContentBlock]>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prompt_suggestion != suggestion {
+            self.prompt_suggestion = suggestion;
+            self.refresh_placeholder(window, cx);
+        }
+    }
+
+    fn refresh_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = self
+            .enabled_prompt_suggestion(cx)
+            .map(|suggestion| prompt_suggestion_label(suggestion))
+            .unwrap_or_else(|| self.placeholder.clone());
         self.editor.update(cx, |editor, cx| {
-            editor.set_placeholder_text(placeholder, window, cx);
+            editor.set_placeholder_text(&placeholder, window, cx);
         });
+        cx.notify();
+    }
+
+    fn enabled_prompt_suggestion(&self, cx: &App) -> Option<&Arc<[acp_v2::ContentBlock]>> {
+        self.prompt_suggestion
+            .as_ref()
+            .filter(|_| agent_settings::AgentSettings::get_global(cx).prompt_suggestions)
+    }
+
+    /// The suggestion on screen, which the editor's own content would otherwise cover.
+    fn visible_prompt_suggestion(&self, cx: &App) -> Option<&Arc<[acp_v2::ContentBlock]>> {
+        let editor = self.editor.read(cx);
+        self.enabled_prompt_suggestion(cx)
+            .filter(|_| editor.is_empty(cx) && !editor.read_only(cx))
+    }
+
+    fn accept_prompt_suggestion(
+        &mut self,
+        _: &AcceptPromptSuggestion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(suggestion) = self.visible_prompt_suggestion(cx).cloned() else {
+            cx.propagate();
+            return;
+        };
+        self.append_message(suggestion.to_vec(), None, window, cx);
+    }
+
+    fn render_prompt_suggestion_hint(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let suggestion = prompt_suggestion_label(self.visible_prompt_suggestion(cx)?);
+        let focus_handle = self.focus_handle(cx);
+        Some(
+            // Leaves room for the expand button in the corner of the composer.
+            div()
+                .absolute()
+                .top_0()
+                .right_5()
+                .bg(cx.theme().colors().editor_background)
+                .child(
+                    Button::new("accept-prompt-suggestion", "Accept")
+                        .label_size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .key_binding(KeyBinding::for_action_in(
+                            &AcceptPromptSuggestion,
+                            &focus_handle,
+                            cx,
+                        ))
+                        .tooltip(Tooltip::text(suggestion))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.accept_prompt_suggestion(&AcceptPromptSuggestion, window, cx);
+                            window.focus(&this.focus_handle(cx), cx);
+                        })),
+                ),
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2164,8 +2252,16 @@ impl Focusable for MessageEditor {
 
 impl Render for MessageEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut key_context = KeyContext::default();
+        key_context.add("MessageEditor");
+        if self.visible_prompt_suggestion(cx).is_some() {
+            key_context.add("has_prompt_suggestion");
+        }
+
         div()
-            .key_context("MessageEditor")
+            .relative()
+            .key_context(key_context)
+            .on_action(cx.listener(Self::accept_prompt_suggestion))
             .on_action(cx.listener(Self::chat))
             .on_action(cx.listener(Self::send_immediately))
             .on_action(cx.listener(Self::chat_with_follow))
@@ -2201,7 +2297,28 @@ impl Render for MessageEditor {
                     },
                 )
             })
+            .children(self.render_prompt_suggestion_hint(cx))
     }
+}
+
+/// Placeholders do not wrap, so the suggestion is shown on a single line.
+fn prompt_suggestion_label(suggestion: &[acp_v2::ContentBlock]) -> SharedString {
+    let mut label = String::new();
+    for block in suggestion {
+        match block {
+            acp_v2::ContentBlock::Text(text) => label.push_str(&text.text),
+            acp_v2::ContentBlock::ResourceLink(link) => {
+                label.push('@');
+                label.push_str(&link.name);
+            }
+            _ => {}
+        }
+    }
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .into()
 }
 
 pub struct MessageEditorAddon {}

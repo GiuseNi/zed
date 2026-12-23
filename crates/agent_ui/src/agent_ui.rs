@@ -337,6 +337,8 @@ actions!(
         ResetFastModeWarnings,
         /// Opens the "Add Context" menu in the message editor.
         OpenAddContextMenu,
+        /// Inserts the prompt suggested by the agent into the message editor.
+        AcceptPromptSuggestion,
         /// Interrupts the current generation and sends the message immediately.
         SendImmediately,
         /// Sends the next queued message immediately.
@@ -1180,6 +1182,7 @@ mod tests {
             terminal_init_command: None,
             cancel_generation_on_terminal_stop: true,
             use_modifier_to_send: true,
+            prompt_suggestions: true,
             message_editor_min_lines: 1,
             tool_permissions: Default::default(),
             sandbox_permissions: Default::default(),

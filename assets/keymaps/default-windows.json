@@ -344,6 +344,13 @@
     },
   },
   {
+    "context": "MessageEditor && has_prompt_suggestion > Editor && !showing_completions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "tab": "agent::AcceptPromptSuggestion",
+    },
+  },
+  {
     "context": "AcpThread > Editor && start_of_input",
     "use_key_equivalents": true,
     "bindings": {

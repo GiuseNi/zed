@@ -24,6 +24,7 @@ use agent_client_protocol::{
     v1::schema::{self as acp, ErrorCode},
     v2::schema as acp_v2,
 };
+use agent_settings::AgentSettings;
 use anyhow::anyhow;
 use collections::HashMap;
 use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
@@ -36,6 +37,7 @@ use project::agent_server_store::{
 use project::context_server_store::ContextServerConfiguration;
 use project::{AgentId, Project};
 use serde::Deserialize;
+use settings::Settings as _;
 use settings::{AgentConfigOptionValue, SettingsStore};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -518,7 +520,11 @@ fn client_builder(
         )
 }
 
-fn client_capabilities_for_agent(agent_id: &AgentId, acp_beta: bool) -> acp::ClientCapabilities {
+fn client_capabilities_for_agent(
+    agent_id: &AgentId,
+    acp_beta: bool,
+    prompt_suggestions: bool,
+) -> acp::ClientCapabilities {
     let mut meta = acp::Meta::from_iter([
         ("terminal_output".into(), true.into()),
         ("terminal-auth".into(), true.into()),
@@ -535,6 +541,7 @@ fn client_capabilities_for_agent(agent_id: &AgentId, acp_beta: bool) -> acp::Cli
         )
         .compaction(acp::CompactionCapabilities::new())
         .notices(acp::NoticeCapabilities::new())
+        .prompt_suggestions(prompt_suggestions.then(acp::PromptSuggestionsCapabilities::new))
         .cursors(acp_beta.then(acp::SessionCursorsCapabilities::new));
 
     acp::ClientCapabilities::new()
@@ -611,6 +618,7 @@ impl AcpConnection {
         let client_capabilities = client_capabilities_for_agent(
             &agent_id,
             cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()),
+            cx.update(|cx| AgentSettings::get_global(cx).prompt_suggestions),
         );
 
         let accepts_subagent_updates = client_capabilities.subagents.is_some();
@@ -5617,7 +5625,7 @@ mod tests {
 
     #[test]
     fn client_capabilities_include_elicitation() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false, true);
         let elicitation = capabilities
             .elicitation
             .expect("elicitation should always be advertised");
@@ -5632,6 +5640,7 @@ mod tests {
             let capabilities = serde_json::to_value(client_capabilities_for_agent(
                 &AgentId::new(agent_id),
                 false,
+                true,
             ))
             .expect("capabilities serialize");
             assert_eq!(capabilities.get("subagents"), Some(&serde_json::json!({})));
@@ -5943,7 +5952,7 @@ mod tests {
 
     #[test]
     fn cursor_client_capabilities_include_parameterized_model_picker_meta() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new(CURSOR_ID), false);
+        let capabilities = client_capabilities_for_agent(&AgentId::new(CURSOR_ID), false, true);
         let meta = capabilities
             .meta
             .expect("expected client capabilities meta");
@@ -5958,7 +5967,7 @@ mod tests {
 
     #[test]
     fn non_cursor_client_capabilities_do_not_include_parameterized_model_picker_meta() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false, true);
         let meta = capabilities
             .meta
             .expect("expected client capabilities meta");
@@ -5968,7 +5977,7 @@ mod tests {
 
     #[test]
     fn client_capabilities_include_boolean_config_options() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false, true);
 
         assert!(
             capabilities
@@ -5980,14 +5989,23 @@ mod tests {
     }
 
     #[test]
+    fn client_capabilities_omit_disabled_prompt_suggestions() {
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false, false);
+        let session = capabilities
+            .session
+            .expect("session capabilities should be advertised");
+        assert!(session.prompt_suggestions.is_none());
+    }
+
+    #[test]
     fn client_capabilities_include_compaction_and_notices() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false, true);
         let capabilities =
             serde_json::to_value(capabilities).expect("client capabilities should serialize");
         let session = capabilities
             .get("session")
             .expect("session capabilities should be advertised");
-        for capability in ["compaction", "notices"] {
+        for capability in ["compaction", "notices", "promptSuggestions"] {
             assert_eq!(
                 session.get(capability),
                 Some(&serde_json::json!({})),
@@ -8199,7 +8217,7 @@ exit 7
         let response = client_conn
             .send_request(
                 acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
-                    client_capabilities_for_agent(&AgentId::new("fake-agent"), false)
+                    client_capabilities_for_agent(&AgentId::new("fake-agent"), false, true)
                         .subagents(accepts_subagent_updates.then(acp::SubagentCapabilities::new)),
                 ),
             )

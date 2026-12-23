@@ -3948,6 +3948,7 @@ pub struct AcpThread {
     cost: Option<SessionCost>,
     prompt_capabilities: acp_v2::PromptCapabilities,
     available_commands: Vec<acp_v2::AvailableCommand>,
+    prompt_suggestion: Option<Arc<[acp_v2::ContentBlock]>>,
     _observe_prompt_capabilities: Task<anyhow::Result<()>>,
     _idle_sleep_subscriptions: Vec<Subscription>,
     terminals: HashMap<acp_v2::TerminalId, Entity<Terminal>>,
@@ -4125,12 +4126,27 @@ pub enum AcpThreadEvent {
     PromptCapabilitiesUpdated,
     Refusal,
     AvailableCommandsUpdated(Vec<acp_v2::AvailableCommand>),
+    PromptSuggestionUpdated,
     ModeUpdated(acp_v2::SessionConfigValueId),
     ConfigOptionsUpdated(Vec<acp_v2::SessionConfigOption>),
     WorkingDirectoriesUpdated,
 }
 
 impl EventEmitter<AcpThreadEvent> for AcpThread {}
+
+fn can_offer_prompt_suggestion(prompt: &[acp_v2::ContentBlock]) -> bool {
+    let has_content = prompt.iter().any(|block| match block {
+        acp_v2::ContentBlock::Text(text) => !text.text.trim().is_empty(),
+        _ => true,
+    });
+    has_content
+        && prompt.iter().all(|block| {
+            matches!(
+                block,
+                acp_v2::ContentBlock::Text(_) | acp_v2::ContentBlock::ResourceLink(_)
+            )
+        })
+}
 
 #[derive(Debug, Clone)]
 pub enum TerminalProviderEvent {
@@ -4261,6 +4277,7 @@ impl AcpThread {
                 | AcpThreadEvent::PromptCapabilitiesUpdated
                 | AcpThreadEvent::Refusal
                 | AcpThreadEvent::AvailableCommandsUpdated(_)
+                | AcpThreadEvent::PromptSuggestionUpdated
                 | AcpThreadEvent::ModeUpdated(_)
                 | AcpThreadEvent::ConfigOptionsUpdated(_)
                 | AcpThreadEvent::WorkingDirectoriesUpdated => {}
@@ -4316,6 +4333,7 @@ impl AcpThread {
             cost: None,
             prompt_capabilities,
             available_commands: Vec::new(),
+            prompt_suggestion: None,
             _observe_prompt_capabilities: task,
             _idle_sleep_subscriptions: vec![
                 idle_sleep_settings_subscription,
@@ -4405,6 +4423,36 @@ impl AcpThread {
     ) {
         self.available_commands = commands.clone();
         cx.emit(AcpThreadEvent::AvailableCommandsUpdated(commands));
+    }
+
+    /// The prompt the agent predicts the user will send next.
+    pub fn prompt_suggestion(&self) -> Option<&Arc<[acp_v2::ContentBlock]>> {
+        self.prompt_suggestion.as_ref()
+    }
+
+    /// Replaces the agent's suggestions, ordered most likely first. Only the first one that
+    /// can be offered is kept.
+    pub fn update_prompt_suggestions(
+        &mut self,
+        suggestions: impl IntoIterator<Item = Vec<acp_v2::ContentBlock>>,
+        cx: &mut Context<Self>,
+    ) {
+        let suggestion = suggestions
+            .into_iter()
+            .find(|prompt| can_offer_prompt_suggestion(prompt))
+            .map(Arc::from);
+        self.set_prompt_suggestion(suggestion, cx);
+    }
+
+    fn set_prompt_suggestion(
+        &mut self,
+        suggestion: Option<Arc<[acp_v2::ContentBlock]>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prompt_suggestion != suggestion {
+            self.prompt_suggestion = suggestion;
+            cx.emit(AcpThreadEvent::PromptSuggestionUpdated);
+        }
     }
 
     pub fn is_draft_thread(&self) -> bool {
@@ -4974,6 +5022,7 @@ impl AcpThread {
         content: Arc<[acp_v2::ContentBlock]>,
         cx: &mut Context<Self>,
     ) -> SubmissionId {
+        self.set_prompt_suggestion(None, cx);
         let id = self.submissions.register(content);
         cx.emit(AcpThreadEvent::SubmissionUpdated(id));
         cx.notify();
@@ -5081,8 +5130,12 @@ impl AcpThread {
 
     fn set_foreground_state(&mut self, state: acp_v2::StateUpdate, cx: &mut Context<Self>) {
         let previous_generation = self.activity.generation();
+        let was_active = self.foreground_activity().is_active();
         self.activity
             .update(state, self.entries.len().saturating_sub(1));
+        if !was_active && self.foreground_activity().is_active() {
+            self.set_prompt_suggestion(None, cx);
+        }
         if self.activity.generation() != previous_generation {
             self.had_error = false;
             self.local_execution_error = None;
@@ -5406,6 +5459,21 @@ impl AcpThread {
                     commands::from_v1(available_commands).map_err(acp_v1::Error::from)?,
                     cx,
                 );
+            }
+            acp_v1::SessionUpdate::PromptSuggestionsUpdate(update) => {
+                let suggestions = update
+                    .suggestions
+                    .into_iter()
+                    .filter_map(|suggestion| {
+                        suggestion
+                            .prompt
+                            .into_iter()
+                            .map(content::from_v1)
+                            .collect::<Result<Vec<_>>>()
+                            .log_err()
+                    })
+                    .collect::<Vec<_>>();
+                self.update_prompt_suggestions(suggestions, cx);
             }
             acp_v1::SessionUpdate::CurrentModeUpdate(acp_v1::CurrentModeUpdate {
                 current_mode_id,
@@ -6291,6 +6359,7 @@ impl AcpThread {
     }
 
     fn truncate_entries(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.set_prompt_suggestion(None, cx);
         let removed = index..self.entries.len();
         let removed_requests = self
             .entries
@@ -23351,6 +23420,76 @@ mod tests {
             &[SharedString::from("Helping with Rust question")],
             "real title should propagate to the connection"
         );
+    }
+
+    #[gpui::test]
+    async fn test_prompt_suggestion_lifecycle(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        let suggest = |prompts: Vec<Vec<acp_v1::ContentBlock>>, cx: &mut TestAppContext| {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .handle_session_update(
+                        acp_v1::SessionUpdate::PromptSuggestionsUpdate(
+                            acp_v1::PromptSuggestionsUpdate::new(
+                                prompts
+                                    .into_iter()
+                                    .map(acp_v1::PromptSuggestion::new)
+                                    .collect(),
+                            ),
+                        ),
+                        cx,
+                    )
+                    .expect("prompt suggestions should apply");
+                thread.prompt_suggestion().cloned()
+            })
+        };
+        let image = acp_v1::ContentBlock::Image(acp_v1::ImageContent::new("data", "image/png"));
+
+        // Blank and unsupported suggestions are skipped in favor of the first usable one.
+        assert_eq!(
+            suggest(
+                vec![
+                    vec!["  ".into()],
+                    vec!["look".into(), image],
+                    vec!["run the tests".into()],
+                    vec!["commit".into()],
+                ],
+                cx
+            )
+            .as_deref(),
+            Some(["run the tests".into()].as_slice())
+        );
+        assert_eq!(suggest(vec![], cx), None);
+
+        suggest(vec![vec!["run the tests".into()]], cx);
+        let submission = thread.update(cx, |thread, cx| {
+            thread.send(vec!["something else".into()], cx)
+        });
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.prompt_suggestion(), None);
+        });
+        drop(submission);
+        cx.run_until_parked();
+
+        suggest(vec![vec!["run the tests".into()]], cx);
+        thread.update(cx, |thread, cx| {
+            thread.truncate_entries(0, cx);
+            assert_eq!(thread.prompt_suggestion(), None);
+        });
     }
 
     #[gpui::test]

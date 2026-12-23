@@ -1215,6 +1215,13 @@
       "enter": "agent::Chat",
     },
   },
+  {
+    "context": "MessageEditor && has_prompt_suggestion > Editor && VimControl && !showing_completions",
+    "bindings": {
+      // Bound again because "vim::Tab" above shadows the base keymap.
+      "tab": "agent::AcceptPromptSuggestion",
+    },
+  },
 
   {
     "context": "SettingsWindow > NavigationMenu && !search",

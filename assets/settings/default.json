@@ -1431,6 +1431,12 @@
     //
     // Default: false
     "use_modifier_to_send": false,
+    // Whether to show the next prompt suggested by an external agent in the empty message editor.
+    // Agents may make an additional model request per turn to generate it.
+    // Agents that are already running keep generating suggestions until they restart.
+    //
+    // Default: true
+    "prompt_suggestions": true,
     // Minimum number of lines to display in the agent message editor.
     //
     // Default: 4

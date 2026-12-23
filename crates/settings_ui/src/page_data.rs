@@ -9639,6 +9639,25 @@ fn ai_page(cx: &App) -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
+                title: "Prompt Suggestions",
+                description: "Whether to show the next prompt suggested by an external agent in the empty message editor. Agents may make an additional model request per turn to generate it.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.prompt_suggestions"),
+                    pick: |settings_content| {
+                        settings_content.agent.as_ref()?.prompt_suggestions.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent
+                            .get_or_insert_default()
+                            .prompt_suggestions = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
                 title: "Message Editor Min Lines",
                 description: "Minimum number of lines to display in the agent message editor.",
                 field: Box::new(SettingField {

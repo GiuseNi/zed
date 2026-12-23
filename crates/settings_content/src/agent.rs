@@ -381,6 +381,12 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub use_modifier_to_send: Option<bool>,
+    /// Whether to show the next prompt suggested by an external agent in the empty message editor.
+    /// Agents may make an additional model request per turn to generate it.
+    /// Agents that are already running keep generating suggestions until they restart.
+    ///
+    /// Default: true
+    pub prompt_suggestions: Option<bool>,
     /// Minimum number of lines of height the agent message editor should have.
     ///
     /// Default: 4

@@ -380,6 +380,7 @@ impl Conversation {
                     | AcpThreadEvent::PromptCapabilitiesUpdated
                     | AcpThreadEvent::Refusal
                     | AcpThreadEvent::AvailableCommandsUpdated(_)
+                    | AcpThreadEvent::PromptSuggestionUpdated
                     | AcpThreadEvent::ModeUpdated(_)
                     | AcpThreadEvent::ConfigOptionsUpdated(_)
                     | AcpThreadEvent::WorkingDirectoriesUpdated
@@ -809,6 +810,7 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
         | AcpThreadEvent::TokenUsageUpdated(_)
         | AcpThreadEvent::PromptCapabilitiesUpdated
         | AcpThreadEvent::AvailableCommandsUpdated(_)
+        | AcpThreadEvent::PromptSuggestionUpdated
         | AcpThreadEvent::ModeUpdated(_)
         | AcpThreadEvent::ConfigOptionsUpdated(_)
         | AcpThreadEvent::SubagentSpawned(_)
@@ -2442,6 +2444,15 @@ impl ConversationView {
                         thread_view.message_editor.update(cx, |editor, cx| {
                             editor.set_placeholder_text(&new_placeholder, window, cx);
                         });
+                    });
+                }
+            }
+            AcpThreadEvent::PromptSuggestionUpdated => {
+                if let Some(thread_view) = self.thread_view(&session_id) {
+                    let suggestion = thread.read(cx).prompt_suggestion().cloned();
+                    let message_editor = thread_view.read(cx).message_editor.clone();
+                    message_editor.update(cx, |editor, cx| {
+                        editor.set_prompt_suggestion(suggestion, window, cx);
                     });
                 }
             }
@@ -10916,6 +10927,117 @@ pub(crate) mod tests {
         assert!(
             cx.delivered_system_notifications().is_empty(),
             "Notification should be closed when thread view is dropped"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_prompt_suggestion_placeholder_and_accept(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let mut bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            )
+            .expect("default keymap should load");
+            for binding in &mut bindings {
+                binding.set_meta(settings::KeybindSource::Default.meta());
+            }
+            cx.bind_keys(bindings);
+        });
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        let message_editor = message_editor(&conversation_view, cx);
+        let editor = message_editor.read_with(cx, |editor, _| editor.editor().clone());
+        message_editor.update_in(cx, |editor, window, cx| {
+            window.focus(&editor.focus_handle(cx), cx);
+        });
+
+        let suggest = |text: &str, cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| {
+                thread.update_prompt_suggestions([vec![text.into()]], cx);
+            });
+            cx.run_until_parked();
+        };
+        let placeholder = |cx: &mut VisualTestContext| {
+            editor
+                .update(cx, |editor, cx| editor.placeholder_text(cx))
+                .expect("placeholder")
+        };
+        let default_placeholder = placeholder(cx);
+
+        suggest("run the\n tests", cx);
+        assert_eq!(placeholder(cx), "run the tests");
+
+        // Text the user already typed wins over the suggestion.
+        message_editor.update_in(cx, |editor, window, cx| editor.set_text("x", window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        message_editor.read_with(cx, |editor, cx| {
+            assert!(!editor.text(cx).contains("run the"));
+        });
+
+        message_editor.update_in(cx, |editor, window, cx| editor.clear(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        message_editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "run the\n tests");
+        });
+        cx.simulate_input("!");
+        message_editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "run the\n tests!");
+        });
+        thread.read_with(cx, |thread, _| assert!(thread.entries().is_empty()));
+
+        // Accepting does not spend the suggestion; sending does.
+        message_editor.update_in(cx, |editor, window, cx| editor.clear(window, cx));
+        assert_eq!(placeholder(cx), "run the tests");
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.agent.get_or_insert_default().prompt_suggestions = Some(false);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(placeholder(cx), default_placeholder);
+        cx.simulate_keystrokes("tab");
+        message_editor.read_with(cx, |editor, cx| {
+            assert!(!editor.text(cx).contains("run the"));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_sending_withdraws_prompt_suggestion(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let message_editor = message_editor(&conversation_view, cx);
+        let editor = message_editor.read_with(cx, |editor, _| editor.editor().clone());
+
+        let default_placeholder = editor.update(cx, |editor, cx| editor.placeholder_text(cx));
+        thread.update(cx, |thread, cx| {
+            thread.update_prompt_suggestions([vec!["commit".into()]], cx);
+        });
+        cx.run_until_parked();
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("something else", window, cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.prompt_suggestion().is_none())
+        });
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.placeholder_text(cx)),
+            default_placeholder
         );
     }
 
