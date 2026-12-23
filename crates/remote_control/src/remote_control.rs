@@ -215,8 +215,9 @@ impl Config {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("invalid remote control config at {}", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error)
-                .with_context(|| format!("failed to read remote control config {}", path.display())),
+            Err(error) => Err(error).with_context(|| {
+                format!("failed to read remote control config {}", path.display())
+            }),
         }
     }
 
@@ -243,10 +244,8 @@ mod tests {
 
     #[test]
     fn config_round_trips_and_defaults_when_missing() -> Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "remote_control_config_test_{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("remote_control_config_test_{}", std::process::id()));
         std::fs::remove_dir_all(&directory).ok();
         assert_eq!(Config::load(&directory)?, Config::default());
         let config = Config {
