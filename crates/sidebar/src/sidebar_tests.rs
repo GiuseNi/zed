@@ -20676,3 +20676,188 @@ async fn test_open_removed_worktree_stays_under_its_project(cx: &mut TestAppCont
         )));
     });
 }
+
+fn archive_test_worktree(sidebar: &Entity<Sidebar>, label: &str, cx: &mut gpui::VisualTestContext) {
+    let (_, header) = test_worktree_header(sidebar, label, cx);
+    assert!(header.can_be_archived());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.archive_worktree(&header.key, &header.project_key, window, cx);
+    });
+    cx.run_until_parked();
+}
+
+fn answer_test_prompt(answer: &str, cx: &mut gpui::VisualTestContext) {
+    cx.simulate_prompt_answer(answer);
+    for _ in 0..4 {
+        cx.run_until_parked();
+    }
+}
+
+#[track_caller]
+fn assert_archive_refused(
+    sidebar: &Entity<Sidebar>,
+    reason: &str,
+    cx: &mut gpui::VisualTestContext,
+) {
+    assert!(!cx.has_pending_prompt(), "nothing should be asked");
+    let errors = sidebar.update(cx, |sidebar, _| {
+        std::mem::take(&mut sidebar.worktree_errors)
+    });
+    assert!(
+        matches!(errors.as_slice(), [error] if error.contains(reason)),
+        "expected {reason:?}, got {errors:?}"
+    );
+}
+
+async fn archived_test_worktrees(
+    title: &str,
+    cx: &mut gpui::VisualTestContext,
+) -> Vec<agent_ui::thread_metadata_store::ArchivedGitWorktree> {
+    let thread_id = test_thread_metadata(title, cx).thread_id;
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .get_archived_worktrees_for_thread(thread_id, cx)
+    })
+    .await
+    .expect("archived worktrees should be readable")
+}
+
+#[gpui::test]
+async fn test_archive_worktree_and_restore_it(cx: &mut TestAppContext) {
+    let (fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    fs.insert_tree(
+        "/wt/alfa",
+        serde_json::json!({
+            ".gitignore": ".env\nbuild",
+            ".env": "SECRET",
+            "build": { "out": "" },
+            "src": {},
+        }),
+    )
+    .await;
+    save_worktree_test_threads(cx);
+    updated_entries(&sidebar, cx);
+    let (_, main_header) = test_worktree_header(&sidebar, "Cartella principale", cx);
+    assert!(!main_header.can_be_archived());
+
+    archive_test_worktree(&sidebar, "alfa", cx);
+    let (title, details) = cx.pending_prompt().expect("archiving should be confirmed");
+    assert_eq!(title, "Archiviare il worktree «alfa»?");
+    assert!(details.contains("Thread da archiviare: 1"), "{details}");
+    assert!(details.contains("• .env"), "{details}");
+    assert!(details.contains("• build/"), "{details}");
+    assert!(!details.contains("build/out"), "{details}");
+    assert!(!details.contains("src"), "{details}");
+
+    answer_test_prompt("Annulla", cx);
+    assert!(fs.is_dir(Path::new("/wt/alfa")).await);
+    assert!(!test_thread_metadata("Alfa", cx).archived);
+
+    archive_test_worktree(&sidebar, "alfa", cx);
+    answer_test_prompt("Archivia", cx);
+    updated_entries(&sidebar, cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.worktree_errors, Vec::<String>::new());
+        assert!(sidebar.archiving_worktrees.is_empty());
+    });
+    assert!(!fs.is_dir(Path::new("/wt/alfa")).await);
+    assert!(test_thread_metadata("Alfa", cx).archived);
+    assert!(!test_thread_metadata("Beta", cx).archived);
+    assert_eq!(
+        worktree_header_labels(&sidebar, cx),
+        vec!["Cartella principale", "beta"]
+    );
+    assert_eq!(archived_test_worktrees("Alfa", cx).await.len(), 1);
+
+    let metadata = test_thread_metadata("Alfa", cx);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.open_thread_from_archive(metadata, window, cx);
+    });
+    for _ in 0..4 {
+        cx.run_until_parked();
+    }
+    assert!(fs.is_dir(Path::new("/wt/alfa")).await);
+    assert!(!test_thread_metadata("Alfa", cx).archived);
+}
+
+#[gpui::test]
+async fn test_failed_worktree_removal_keeps_the_saved_changes(cx: &mut TestAppContext) {
+    let (fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    updated_entries(&sidebar, cx);
+
+    archive_test_worktree(&sidebar, "alfa", cx);
+    fs.set_remove_dir_error("/wt/alfa", "the folder is in use".into());
+    answer_test_prompt("Archivia", cx);
+
+    assert_archive_refused(&sidebar, "Le modifiche sono salvate", cx);
+    assert!(fs.is_dir(Path::new("/wt/alfa")).await);
+    assert!(test_thread_metadata("Alfa", cx).archived);
+    assert_eq!(archived_test_worktrees("Alfa", cx).await.len(), 1);
+}
+
+#[gpui::test]
+async fn test_archive_worktree_refuses_what_it_cannot_restore(cx: &mut TestAppContext) {
+    let (fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    updated_entries(&sidebar, cx);
+    archive_test_worktree(&sidebar, "alfa", cx);
+    assert_archive_refused(&sidebar, "non ha nessun thread", cx);
+
+    save_worktree_test_threads(cx);
+    fs.insert_tree("/other", serde_json::json!({})).await;
+    save_thread_metadata_with_main_paths(
+        "Condiviso",
+        "Condiviso",
+        PathList::new(&[Path::new("/wt/beta"), Path::new("/other")]),
+        PathList::new(&[Path::new("/project"), Path::new("/other")]),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 4, 0, 0, 0).unwrap(),
+        cx,
+    );
+    updated_entries(&sidebar, cx);
+    archive_test_worktree(&sidebar, "beta", cx);
+    assert_archive_refused(&sidebar, "insieme ad altre cartelle", cx);
+    assert!(fs.is_dir(Path::new("/wt/beta")).await);
+    assert!(!test_thread_metadata("Beta", cx).archived);
+}
+
+#[gpui::test]
+async fn test_archive_worktree_refuses_work_in_progress(cx: &mut TestAppContext) {
+    let (test, cx) = init_worktree_status_test(cx).await;
+    let connection = StubAgentConnection::new();
+    let session_id =
+        start_running_test_thread(&test.alfa_panel, &test.alfa_project, &connection, cx).await;
+    updated_entries(&test.sidebar, cx);
+    archive_test_worktree(&test.sidebar, "alfa", cx);
+    assert_archive_refused(&test.sidebar, "un thread è in esecuzione", cx);
+
+    connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    let buffer = test
+        .alfa_project
+        .update(cx, |project, cx| {
+            project.open_local_buffer("/wt/alfa/note.txt", cx)
+        })
+        .await
+        .expect("the file should open");
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "x")], None, cx));
+    updated_entries(&test.sidebar, cx);
+    archive_test_worktree(&test.sidebar, "alfa", cx);
+    assert_archive_refused(&test.sidebar, "modifiche non salvate", cx);
+}
+
+#[gpui::test]
+async fn test_archive_removed_worktree_leaves_its_folder(cx: &mut TestAppContext) {
+    let folder = "/worktrees/project/vecchio/project";
+    let (fs, sidebar, cx) = init_closed_project_test(&[folder], cx).await;
+    save_test_thread("Vecchio", folder, folder, 1, cx);
+    updated_entries(&sidebar, cx);
+
+    archive_test_worktree(&sidebar, "vecchio", cx);
+    let (title, _) = cx.pending_prompt().expect("archiving should be confirmed");
+    assert_eq!(title, "Archiviare i thread del worktree «vecchio»?");
+    answer_test_prompt("Archivia", cx);
+
+    assert!(test_thread_metadata("Vecchio", cx).archived);
+    assert!(fs.is_dir(Path::new(folder)).await);
+}

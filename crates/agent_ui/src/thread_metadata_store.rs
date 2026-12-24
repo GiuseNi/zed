@@ -1854,7 +1854,8 @@ impl ThreadMetadataDb {
             "SELECT a.id, a.worktree_path, a.main_repo_path, a.branch_name, a.staged_commit_hash, a.unstaged_commit_hash, a.original_commit_hash \
              FROM archived_git_worktrees a \
              JOIN thread_archived_worktrees t ON a.id = t.archived_worktree_id \
-             WHERE t.thread_id = ?1",
+             WHERE t.thread_id = ?1 \
+             ORDER BY a.id",
         )?(thread_id)
     }
 

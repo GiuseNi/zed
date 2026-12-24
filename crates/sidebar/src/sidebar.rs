@@ -33,7 +33,7 @@ use feature_flags::{
 use gpui::{
     Action as _, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Decorations,
     DismissEvent, Entity, EntityId, FocusHandle, Focusable, FontWeight, KeyContext, ListState,
-    Modifiers, Pixels, Render, SharedString, Task, TaskExt, WeakEntity, Window,
+    Modifiers, Pixels, PromptLevel, Render, SharedString, Task, TaskExt, WeakEntity, Window,
     WindowBackgroundAppearance, WindowHandle, linear_color_stop, linear_gradient, list, prelude::*,
     px,
 };
@@ -439,6 +439,8 @@ const DETACHED_BRANCH_LABEL: &str = "nessun branch";
 /// Lines up the rows of a worktree with its name: the header's padding, disclosure icon and gap.
 const WORKTREE_ROW_INDENT: Rems = rems(0.5 + 0.875 + 0.25);
 const REMOVED_WORKTREE_LABEL: &str = "rimosso";
+const ARCHIVING_WORKTREE_LABEL: &str = "archiviazione…";
+const MAX_LISTED_IGNORED_PATHS: usize = 10;
 const BRANCH_SEPARATOR: &str = ", ";
 
 #[derive(Clone)]
@@ -461,6 +463,12 @@ struct WorktreeHeader {
 impl WorktreeHeader {
     fn is_empty(&self) -> bool {
         self.entry_count == 0
+    }
+
+    fn can_be_archived(&self) -> bool {
+        self.key.folder_paths != *self.project_key.path_list()
+            && self.key.folder_paths.paths().len() == 1
+            && !(self.is_removed && self.is_empty())
     }
 
     fn branch_label(&self) -> Option<SharedString> {
@@ -956,6 +964,100 @@ fn local_project_folder(key: &ProjectGroupKey) -> Option<&PathBuf> {
     }
 }
 
+fn unarchived_threads_in_folder(
+    path: &Path,
+    host: Option<&RemoteConnectionOptions>,
+    cx: &App,
+) -> Vec<ThreadId> {
+    ThreadMetadataStore::global(cx)
+        .read(cx)
+        .entries()
+        .filter(|thread| {
+            !thread.archived
+                && !thread.is_draft()
+                && thread.matches_remote_connection(host)
+                && thread.references_folder_path(path)
+        })
+        .map(|thread| thread.thread_id)
+        .collect()
+}
+
+fn worktree_archive_details(plan: &thread_worktree_archive::RootPlan, cx: &App) -> String {
+    let branch = plan.branch_name.as_deref().unwrap_or(DETACHED_BRANCH_LABEL);
+    let thread_count =
+        unarchived_threads_in_folder(&plan.root_path, plan.remote_connection.as_ref(), cx).len();
+    let mut details = format!(
+        "Cartella: {}\nBranch: {branch}\nThread da archiviare: {thread_count}\n\n\
+         Le modifiche non ancora in un commit, compresi i file nuovi, vengono salvate in Git e la \
+         cartella viene rimossa. Per ripristinare tutto, riapri un suo thread dalla cronologia.",
+        plan.root_path.display()
+    );
+
+    let ignored_paths = plan
+        .affected_projects
+        .first()
+        .and_then(|affected| {
+            affected
+                .project
+                .read(cx)
+                .worktree_for_id(affected.worktree_id, cx)
+        })
+        .map(|worktree| ignored_paths(worktree.read(cx)))
+        .unwrap_or_default();
+    if !ignored_paths.is_empty() {
+        details.push_str("\n\nAndranno persi questi file ignorati da Git:");
+        for path in ignored_paths.iter().take(MAX_LISTED_IGNORED_PATHS) {
+            details.push_str(&format!("\n• {path}"));
+        }
+        if let Some(hidden_count @ 1..) = ignored_paths.len().checked_sub(MAX_LISTED_IGNORED_PATHS)
+        {
+            details.push_str(&format!("\n• e altri {hidden_count}"));
+        }
+    }
+    details
+}
+
+/// Leaves out what is inside a folder that is ignored itself.
+fn ignored_paths(worktree: &project::Worktree) -> Vec<String> {
+    let mut ignored_entries: Vec<&project::Entry> = Vec::new();
+    for entry in worktree.entries(true, 0) {
+        let is_listed = ignored_entries
+            .last()
+            .is_some_and(|ignored| entry.path.starts_with(&ignored.path));
+        if entry.is_ignored && !is_listed && entry.path.as_unix_str() != git::DOT_GIT {
+            ignored_entries.push(entry);
+        }
+    }
+    ignored_entries
+        .into_iter()
+        .map(|entry| {
+            let path = entry.path.as_unix_str();
+            if entry.is_dir() {
+                format!("{path}/")
+            } else {
+                path.to_string()
+            }
+        })
+        .collect()
+}
+
+async fn confirm_worktree_archive(
+    title: &str,
+    details: &str,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<bool> {
+    let answer = cx.update(|window, cx| {
+        window.prompt(
+            PromptLevel::Warning,
+            title,
+            Some(details),
+            &["Archivia", "Annulla"],
+            cx,
+        )
+    })?;
+    Ok(answer.await == Ok(0))
+}
+
 async fn read_folder_repository(
     fs: Arc<dyn fs::Fs>,
     folder: PathBuf,
@@ -1368,6 +1470,7 @@ async fn open_worktree_workspace(
     sidebar: &WeakEntity<Sidebar>,
     key: &WorktreeKey,
     project_key: ProjectGroupKey,
+    open_mode: OpenMode,
     fs: Arc<dyn fs::Fs>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<Option<Entity<Workspace>>> {
@@ -1404,7 +1507,7 @@ async fn open_worktree_workspace(
                 Some(project_key),
                 |options, window, cx| connect_remote(active_workspace, options, window, cx),
                 None,
-                OpenMode::Activate,
+                open_mode,
                 None,
                 window,
                 cx,
@@ -1532,6 +1635,7 @@ pub struct Sidebar {
     view: SidebarView,
     restoring_tasks: HashMap<agent_ui::ThreadId, Task<()>>,
     opening_worktrees: HashMap<WorktreeKey, Task<()>>,
+    archiving_worktrees: HashSet<WorktreeKey>,
     folders_on_disk: HashMap<PathBuf, FolderOnDisk>,
     /// The text of a toast can't be read back.
     #[cfg(test)]
@@ -1726,6 +1830,7 @@ impl Sidebar {
             view: SidebarView::default(),
             restoring_tasks: HashMap::new(),
             opening_worktrees: HashMap::new(),
+            archiving_worktrees: HashSet::new(),
             folders_on_disk: HashMap::new(),
             #[cfg(test)]
             worktree_errors: Vec::new(),
@@ -1882,7 +1987,17 @@ impl Sidebar {
             async move |this, cx| {
                 let workspace = match open_workspace {
                     Some(workspace) => Ok(Some(workspace)),
-                    None => open_worktree_workspace(&this, &key, project_key, fs, cx).await,
+                    None => {
+                        open_worktree_workspace(
+                            &this,
+                            &key,
+                            project_key,
+                            OpenMode::Activate,
+                            fs,
+                            cx,
+                        )
+                        .await
+                    }
                 };
                 let result = match workspace {
                     Ok(Some(workspace)) => wait_for_agent_panel(workspace, cx).await.map(Some),
@@ -1906,6 +2021,306 @@ impl Sidebar {
             }
         });
         self.opening_worktrees.insert(key.clone(), task);
+    }
+
+    /// Archives the threads of a worktree, saves its uncommitted changes in git and removes its
+    /// folder. Reopening one of the threads from the history restores everything.
+    fn archive_worktree(
+        &mut self,
+        key: &WorktreeKey,
+        project_key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.archiving_worktrees.insert(key.clone()) {
+            return;
+        }
+        cx.notify();
+
+        let name = self.worktree_name(key);
+        let is_removed = self.is_removed_worktree(key);
+        let fs = <dyn fs::Fs>::global(cx);
+        let key = key.clone();
+        let project_key = project_key.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = if is_removed {
+                Self::archive_removed_worktree(&this, &key, &name, cx).await
+            } else {
+                Self::archive_worktree_on_disk(&this, &key, project_key, &name, fs, cx).await
+            };
+            this.update(cx, |this, cx| {
+                this.archiving_worktrees.remove(&key);
+                if let Err(error) = result {
+                    this.show_worktree_error(
+                        format!("Non riesco ad archiviare il worktree «{name}»: {error:#}"),
+                        cx,
+                    );
+                }
+                for folder in this.folders_on_disk.values_mut() {
+                    folder.is_stale = true;
+                }
+                this.update_entries(cx);
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    async fn archive_worktree_on_disk(
+        this: &WeakEntity<Self>,
+        key: &WorktreeKey,
+        project_key: ProjectGroupKey,
+        name: &str,
+        fs: Arc<dyn fs::Fs>,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        let host = key.host.as_ref();
+        // The workspace must not outlive this block: it would keep the folder in use.
+        let plan = {
+            let open_workspace = this.read_with(cx, |this, cx| {
+                this.multi_workspace.upgrade().and_then(|multi_workspace| {
+                    multi_workspace
+                        .read(cx)
+                        .workspace_for_paths(&key.folder_paths, host, cx)
+                })
+            })?;
+            let workspace = match open_workspace {
+                Some(workspace) => workspace,
+                None => open_worktree_workspace(this, key, project_key, OpenMode::Add, fs, cx)
+                    .await?
+                    .context("la cartella non esiste più")?,
+            };
+            Self::wait_for_archive_workspace_metadata(&workspace, cx).await;
+
+            let (path, workspaces) = this.read_with(cx, |this, cx| {
+                let root_paths = workspace.read(cx).root_paths(cx);
+                let [path] = root_paths.as_slice() else {
+                    anyhow::bail!("è aperto insieme ad altre cartelle");
+                };
+                this.check_worktree_can_be_archived(path, host, cx)?;
+                Ok((path.to_path_buf(), this.archive_workspaces(cx)))
+            })??;
+            thread_worktree_archive::build_requested_root_plan(&path, host, &workspaces, cx).await?
+        };
+        let path = plan.root_path.clone();
+
+        let details = this.read_with(cx, |_, cx| worktree_archive_details(&plan, cx))?;
+        let title = format!("Archiviare il worktree «{name}»?");
+        if !confirm_worktree_archive(&title, &details, cx).await? {
+            return Ok(());
+        }
+
+        let (remove_task, close_item_tasks) = this.update_in(cx, |this, window, cx| {
+            // Things may have changed while the question was open.
+            this.check_worktree_can_be_archived(&path, host, cx)?;
+            let mut workspaces_to_remove = Vec::new();
+            let close_item_tasks = this.close_items_for_archived_worktrees(
+                std::slice::from_ref(&plan),
+                &mut workspaces_to_remove,
+                window,
+                cx,
+            );
+            anyhow::Ok((
+                this.remove_archived_workspaces(workspaces_to_remove, window, cx),
+                close_item_tasks,
+            ))
+        })??;
+        if !remove_task.await? {
+            return Ok(());
+        }
+        for task in close_item_tasks {
+            task.await?;
+        }
+
+        thread_worktree_archive::persist_worktree_state(&plan, cx)
+            .await
+            .context("non ho potuto salvare le modifiche, quindi thread e cartella restano")?;
+        this.update(cx, |this, cx| {
+            this.archive_threads_in_folder(&path, host, cx)
+        })?;
+
+        // From here on the saved state is never rolled back: a removal that fails halfway, for
+        // example because a program holds a file open, may already have deleted some files.
+        thread_worktree_archive::remove_root(plan, cx)
+            .await
+            .context(
+                "la cartella non è stata rimossa del tutto. Le modifiche sono salvate: per \
+                 ripristinarle riapri un suo thread dalla cronologia",
+            )
+    }
+
+    /// Git has already forgotten the worktree, so only its threads are archived.
+    async fn archive_removed_worktree(
+        this: &WeakEntity<Self>,
+        key: &WorktreeKey,
+        name: &str,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        let host = key.host.as_ref();
+        let [path] = key.folder_paths.paths() else {
+            anyhow::bail!("ha più cartelle");
+        };
+        let thread_count = this.read_with(cx, |this, cx| {
+            this.check_worktree_can_be_archived(path, host, cx)?;
+            anyhow::Ok(unarchived_threads_in_folder(path, host, cx).len())
+        })??;
+        let title = format!("Archiviare i thread del worktree «{name}»?");
+        let details = format!(
+            "Thread da archiviare: {thread_count}\n\n\
+             Il worktree è già stato rimosso: la cartella non viene toccata."
+        );
+        if !confirm_worktree_archive(&title, &details, cx).await? {
+            return Ok(());
+        }
+
+        let remove_task = this.update_in(cx, |this, window, cx| {
+            this.check_worktree_can_be_archived(path, host, cx)?;
+            let open_workspace = this.multi_workspace.upgrade().and_then(|multi_workspace| {
+                multi_workspace
+                    .read(cx)
+                    .workspace_for_paths(&key.folder_paths, host, cx)
+            });
+            anyhow::Ok(this.remove_archived_workspaces(
+                open_workspace.into_iter().collect(),
+                window,
+                cx,
+            ))
+        })??;
+        if remove_task.await? {
+            this.update(cx, |this, cx| {
+                this.archive_threads_in_folder(path, host, cx)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Returns whether the workspaces were closed, `false` if the user chose to keep them open.
+    fn remove_archived_workspaces(
+        &self,
+        workspaces: Vec<Entity<Workspace>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<bool>> {
+        if workspaces.is_empty() {
+            return Task::ready(Ok(true));
+        }
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return Task::ready(Ok(false));
+        };
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.remove(workspaces, RemovalIntent::KeepProject, window, cx)
+        })
+    }
+
+    fn archive_threads_in_folder(
+        &mut self,
+        path: &Path,
+        host: Option<&RemoteConnectionOptions>,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_empty_drafts_for_archive_targets([(path, host)], cx);
+        for thread_id in unarchived_threads_in_folder(path, host, cx) {
+            if self
+                .active_entry
+                .as_ref()
+                .is_some_and(|entry| entry.is_active_thread(&thread_id))
+            {
+                self.active_entry = None;
+            }
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.archive(thread_id, None, cx);
+            });
+        }
+    }
+
+    /// Refuses whatever would lose work or stop an agent, or could not be restored.
+    fn check_worktree_can_be_archived(
+        &self,
+        path: &Path,
+        host: Option<&RemoteConnectionOptions>,
+        cx: &App,
+    ) -> anyhow::Result<()> {
+        let window_workspaces = self
+            .multi_workspace
+            .upgrade()
+            .map(|multi_workspace| {
+                multi_workspace
+                    .read(cx)
+                    .workspaces()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let workspaces = self.archive_workspaces(cx);
+        for workspace in &workspaces {
+            let project = workspace.read(cx).project().read(cx);
+            if project.remote_connection_identity(cx) != host.map(|host| host.identity()) {
+                continue;
+            }
+            let Some(worktree_id) = project
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx))
+                .find(|worktree| worktree.abs_path().as_ref() == path)
+                .map(|worktree| worktree.id())
+            else {
+                continue;
+            };
+            anyhow::ensure!(
+                window_workspaces.contains(workspace),
+                "è aperto anche in un'altra finestra"
+            );
+            anyhow::ensure!(
+                !all_thread_infos_for_workspace(workspace, cx).any(|thread| matches!(
+                    thread.status,
+                    AgentThreadStatus::Running | AgentThreadStatus::WaitingForConfirmation
+                )),
+                "un thread è in esecuzione o aspetta una risposta"
+            );
+            anyhow::ensure!(
+                !project
+                    .dirty_buffers(cx)
+                    .any(|buffer_path| buffer_path.worktree_id == worktree_id),
+                "ci sono file aperti con modifiche non salvate"
+            );
+            // Git would only save which commit a nested repository is on, not its files.
+            anyhow::ensure!(
+                !project.repositories(cx).values().any(|repository| {
+                    let folder = repository.read(cx).snapshot().work_directory_abs_path;
+                    folder.as_ref() != path && folder.starts_with(path)
+                }),
+                "contiene un altro repository Git, che non verrebbe salvato"
+            );
+        }
+
+        anyhow::ensure!(
+            !TerminalThreadMetadataStore::try_global(cx).is_some_and(|store| {
+                store
+                    .read(cx)
+                    .path_is_referenced_by_terminal(None, path, host)
+            }),
+            "c'è un terminale aperto: chiudilo prima"
+        );
+
+        let mut has_thread = false;
+        for thread in ThreadMetadataStore::global(cx).read(cx).entries() {
+            if !thread.matches_remote_connection(host) || !thread.references_folder_path(path) {
+                continue;
+            }
+            has_thread |= !thread.is_draft();
+            if thread.archived || !Self::thread_blocks_worktree_archive(thread, &workspaces, cx) {
+                continue;
+            }
+            anyhow::ensure!(
+                !thread.is_draft(),
+                "c'è una bozza non inviata: inviala o eliminala prima"
+            );
+            anyhow::ensure!(
+                thread.folder_paths().paths().len() == 1,
+                "un thread lo usa insieme ad altre cartelle"
+            );
+        }
+        anyhow::ensure!(has_thread, "non ha nessun thread da cui ripristinarlo");
+        Ok(())
     }
 
     fn show_worktree_error(&mut self, message: String, cx: &mut Context<Self>) {
@@ -3559,6 +3974,7 @@ impl Sidebar {
                 )
             }
             ListEntry::WorktreeHeader(header) => {
+                self.project_header_menu_handles.entry(ix).or_default();
                 self.render_worktree_header(ix, header, is_selected, cx)
             }
             ListEntry::Thread(thread) => self.render_thread(ix, thread, is_active, is_selected, cx),
@@ -3610,6 +4026,16 @@ impl Sidebar {
                     this.create_entry_in_worktree(&key, &project_key, window, cx);
                 }
             }));
+        let is_archiving = self.archiving_worktrees.contains(&header.key);
+        let menu_handle = (header.can_be_archived() && !is_archiving).then(|| {
+            self.project_header_menu_handles
+                .get(&ix)
+                .cloned()
+                .unwrap_or_default()
+        });
+        let menu = menu_handle
+            .clone()
+            .map(|menu_handle| self.render_worktree_menu(ix, header, menu_handle, &group_name, cx));
         let color = cx.theme().colors();
 
         h_flex()
@@ -3669,12 +4095,16 @@ impl Sidebar {
                 this.child(render_status_indicators("worktree-", ix, header.status))
             })
             .child(h_flex().flex_1().min_w_0().justify_end().map(|this| {
-                if header.is_removed {
+                if header.is_removed || is_archiving {
                     this.child(
-                        Label::new(REMOVED_WORKTREE_LABEL)
-                            .size(LabelSize::Small)
-                            .color(Color::Placeholder)
-                            .italic(),
+                        Label::new(if is_archiving {
+                            ARCHIVING_WORKTREE_LABEL
+                        } else {
+                            REMOVED_WORKTREE_LABEL
+                        })
+                        .size(LabelSize::Small)
+                        .color(Color::Placeholder)
+                        .italic(),
                     )
                 } else {
                     this.when_some(header.branch_label(), |this, branch_label| {
@@ -3687,7 +4117,21 @@ impl Sidebar {
                     })
                 }
             }))
-            .when(!header.is_removed, |this| {
+            .when_some(menu, |this, menu| {
+                this.child(div().flex_none().child(menu).on_mouse_down(
+                    gpui::MouseButton::Left,
+                    |_, _, cx| {
+                        cx.stop_propagation();
+                    },
+                ))
+            })
+            .when_some(menu_handle, |this, menu_handle| {
+                this.on_mouse_down(gpui::MouseButton::Right, move |_, window, cx| {
+                    cx.stop_propagation();
+                    menu_handle.toggle(window, cx);
+                })
+            })
+            .when(!header.is_removed && !is_archiving, |this| {
                 this.child(div().flex_none().child(new_thread_button).on_mouse_down(
                     gpui::MouseButton::Left,
                     |_, _, cx| {
@@ -3699,6 +4143,45 @@ impl Sidebar {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_worktree_header(&key, &project_key, window, cx);
             }))
+            .into_any_element()
+    }
+
+    fn render_worktree_menu(
+        &self,
+        ix: usize,
+        header: &WorktreeHeader,
+        menu_handle: PopoverMenuHandle<ContextMenu>,
+        group_name: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_menu_open = menu_handle.is_deployed();
+        let sidebar = cx.weak_entity();
+        let key = header.key.clone();
+        let project_key = header.project_key.clone();
+
+        PopoverMenu::new(("worktree-menu", ix))
+            .with_handle(menu_handle)
+            .trigger(
+                IconButton::new(("worktree-menu-trigger", ix), IconName::Ellipsis)
+                    .icon_size(IconSize::Small)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                    .when(!is_menu_open, |this| this.visible_on_hover(group_name)),
+            )
+            .menu(move |window, cx| {
+                let sidebar = sidebar.clone();
+                let key = key.clone();
+                let project_key = project_key.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.entry("Archivia worktree…", None, move |window, cx| {
+                        sidebar
+                            .update(cx, |sidebar, cx| {
+                                sidebar.archive_worktree(&key, &project_key, window, cx);
+                            })
+                            .ok();
+                    })
+                }))
+            })
+            .anchor(gpui::Anchor::TopRight)
             .into_any_element()
     }
 

@@ -81,6 +81,21 @@ con il worktree più marcato. I thread sono rientrati, con l'icona allineata al 
 - Il "+" sul progetto non cambia: apre il menu per scegliere un worktree già aperto o crearne uno nuovo.
 - Se l'apertura non riesce, un messaggio spiega il motivo.
 
+### Archiviare un worktree
+
+- "Archivia worktree…" sta nel menu "…" del worktree, che si apre anche con il tasto destro.
+  Vale anche per i worktree creati fuori da Zed. Non c'è un comando per eliminare.
+- La conferma indica cartella, branch, numero di thread ed elenco dei file ignorati da Git, che andranno persi.
+- Zed salva in Git le modifiche non ancora in un commit, compresi i file nuovi. Poi archivia i thread e rimuove la cartella.
+  Branch e commit restano. Se il salvataggio non riesce, thread e cartella restano dove sono.
+- Se la cartella non si riesce a rimuovere, il salvataggio resta.
+- Per ripristinare tutto si riapre un suo thread dalla cronologia.
+- Non si può archiviare, e un messaggio spiega perché, se nel worktree c'è un thread in esecuzione o in attesa,
+  un terminale, una bozza, un file non salvato o un altro repository; se è aperto in un'altra finestra;
+  se un thread lo usa insieme ad altre cartelle; se non ha thread da cui ripristinarlo.
+- La voce manca sulla cartella principale e sui worktree con più cartelle.
+- Per un worktree già rimosso si archiviano solo i thread.
+
 ### Branch
 
 - È quello attivo ora nel worktree e si aggiorna quando cambia.
@@ -114,7 +129,7 @@ con il worktree più marcato. I thread sono rientrati, con l'icona allineata al 
 
 ## Vincoli
 
-- Il lavoro resta in `crates/sidebar`, soprattutto in `sidebar.rs`, tranne il rientro delle righe in `ThreadItem` (`crates/ui`). I nuovi testi sono in italiano, come nel resto del fork.
+- Il lavoro resta in `crates/sidebar`, soprattutto in `sidebar.rs`, tranne il rientro delle righe in `ThreadItem` (`crates/ui`) e il piano di archiviazione in `crates/agent_ui`. I nuovi testi sono in italiano, come nel resto del fork.
 - Un worktree è identificato dalle cartelle del thread, così funzionano anche i progetti con più cartelle.
 - Gli stati vanno calcolati anche per i gruppi chiusi, i cui thread oggi non vengono caricati quando è chiuso il progetto.
 - Prima di modificare il codice va applicata la regola di `AGENTS.md` sull'avviso in `README.md`.
@@ -128,6 +143,7 @@ Test automatici in `sidebar_tests.rs`:
 - progetto non aperto: worktree, branch e aggiornamento al ritorno sulla finestra;
 - worktree rimossi riuniti sotto il progetto, anche quando sono aperti, e cartelle estranee lasciate dove sono;
 - creazione di un thread in un worktree aperto, non ancora aperto e che non si riesce ad aprire;
+- archiviazione: conferma e annullamento, ripristino, motivi che la impediscono, worktree già rimosso;
 - pallini "finito" ripristinati dopo il riavvio e scartati se il thread non c'è più;
 - ordine dei gruppi;
 - cambio di branch;
