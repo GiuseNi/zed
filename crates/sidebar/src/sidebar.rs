@@ -1,4 +1,5 @@
 mod thread_switcher;
+mod worktree_groups;
 
 use acp_thread::ThreadStatus;
 use action_log::DiffStats;
