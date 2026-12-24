@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use ui::AgentThreadStatus;
 use util::path_list::PathList;
+use util::paths::PathStyle;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WorktreeKey {
@@ -65,6 +66,25 @@ pub(crate) fn bare_main_paths<'a>(
         })
         .map(|(main_path, _)| main_path.to_path_buf())
         .collect()
+}
+
+/// Whether `folder_path` is where Zed would create a worktree of the repository at `main_path`.
+pub(crate) fn is_managed_worktree_path(
+    folder_path: &Path,
+    main_path: &Path,
+    worktree_directory_setting: &str,
+) -> bool {
+    let Ok(directory) = project::worktrees_directory_for_repo(
+        main_path,
+        worktree_directory_setting,
+        PathStyle::local(),
+    ) else {
+        return false;
+    };
+    folder_path.file_name() == main_path.file_name()
+        && folder_path
+            .parent()
+            .is_some_and(|parent| parent != directory && parent.starts_with(&directory))
 }
 
 pub(crate) fn known_worktrees(
@@ -357,6 +377,26 @@ mod tests {
             ),
             vec![paths("/wt/alfa"), paths("/wt/beta")]
         );
+    }
+
+    #[test]
+    fn managed_worktree_path_needs_the_layout_zed_creates() {
+        let main_path = Path::new(util::path!("/projects/app"));
+        let is_managed =
+            |path: &str| is_managed_worktree_path(Path::new(path), main_path, "../worktrees");
+
+        assert!(is_managed(util::path!("/projects/worktrees/app/alfa/app")));
+        assert!(is_managed(util::path!(
+            "/projects/worktrees/app/team/alfa/app"
+        )));
+        assert!(!is_managed(util::path!("/projects/worktrees/app/app")));
+        assert!(!is_managed(util::path!(
+            "/projects/worktrees/app/alfa/other"
+        )));
+        assert!(!is_managed(util::path!(
+            "/projects/worktrees/other/alfa/app"
+        )));
+        assert!(!is_managed(util::path!("/projects/app-alfa")));
     }
 
     #[test]

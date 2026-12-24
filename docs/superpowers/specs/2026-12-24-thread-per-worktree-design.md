@@ -45,6 +45,9 @@ sito-web
     Thread D                                 4 g
 ```
 
+Il nome del progetto è il più grande e in grassetto. Worktree e thread hanno la stessa dimensione,
+con il worktree più marcato. I thread sono rientrati, con l'icona allineata al nome del worktree.
+
 ## Comportamento
 
 ### Gruppi
@@ -53,8 +56,12 @@ sito-web
   Altrimenti il progetto resta com'è oggi.
 - I worktree senza thread né terminali stanno in fondo, in ordine alfabetico e con testo attenuato.
   Non hanno la freccia, perché non c'è nulla da aprire.
-- I worktree vuoti si conoscono solo se il progetto è aperto nella finestra.
-  Se non lo è, compaiono solo quelli che hanno thread.
+- I worktree si vedono anche se il progetto non è aperto nella finestra: worktree e branch si leggono da Git
+  e si aggiornano quando si torna sulla finestra di Zed.
+  Nei progetti remoti non aperti compaiono solo i worktree che hanno thread.
+- I thread di un worktree rimosso restano sotto il progetto da cui viene, con la scritta "rimosso" e senza "+".
+  Vale per una cartella senza repository Git, se un thread salvato la collega al progetto
+  o se sta dove Zed crea i worktree del progetto. Senza questi indizi resta un progetto a sé.
 - Anche i terminali vengono raggruppati, insieme ai thread.
 - La cartella principale è sempre in cima, anche se vuota. Gli altri worktree con thread seguono per attività più recente.
   Dentro ogni gruppo l'ordine resta quello attuale.
@@ -107,7 +114,7 @@ sito-web
 
 ## Vincoli
 
-- Il lavoro resta in `crates/sidebar`, soprattutto in `sidebar.rs`. I nuovi testi sono in italiano, come nel resto del fork.
+- Il lavoro resta in `crates/sidebar`, soprattutto in `sidebar.rs`, tranne il rientro delle righe in `ThreadItem` (`crates/ui`). I nuovi testi sono in italiano, come nel resto del fork.
 - Un worktree è identificato dalle cartelle del thread, così funzionano anche i progetti con più cartelle.
 - Gli stati vanno calcolati anche per i gruppi chiusi, i cui thread oggi non vengono caricati quando è chiuso il progetto.
 - Prima di modificare il codice va applicata la regola di `AGENTS.md` sull'avviso in `README.md`.
@@ -118,6 +125,8 @@ Test automatici in `sidebar_tests.rs`:
 
 - un solo worktree e più worktree;
 - worktree vuoti: posizione, comparsa e rimozione;
+- progetto non aperto: worktree, branch e aggiornamento al ritorno sulla finestra;
+- worktree rimossi riuniti sotto il progetto, anche quando sono aperti, e cartelle estranee lasciate dove sono;
 - creazione di un thread in un worktree aperto, non ancora aperto e che non si riesce ad aprire;
 - pallini "finito" ripristinati dopo il riavvio e scartati se il thread non c'è più;
 - ordine dei gruppi;

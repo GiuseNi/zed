@@ -17483,6 +17483,7 @@ dependencies = [
  "ui",
  "unicode-segmentation",
  "util",
+ "which",
  "workspace",
  "zed_actions",
 ]

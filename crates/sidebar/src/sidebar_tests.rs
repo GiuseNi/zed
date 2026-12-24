@@ -20471,3 +20471,207 @@ async fn test_search_ignores_main_folder_label(cx: &mut TestAppContext) {
 
     assert_eq!(worktree_rows_as_strings(&sidebar, cx), Vec::<String>::new());
 }
+
+/// `/project` has the worktree `alfa` and is listed without being open, while `/other` is open.
+async fn init_closed_project_test(
+    leftover_folders: &[&str],
+    cx: &mut TestAppContext,
+) -> (Arc<FakeFs>, Entity<Sidebar>, &mut gpui::VisualTestContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/other", serde_json::json!({ "src": {} }))
+        .await;
+    fs.insert_tree("/project", serde_json::json!({ ".git": {}, "src": {} }))
+        .await;
+    fs.set_branch_name(Path::new("/project/.git"), Some("main"));
+    add_test_worktree(&fs, "alfa").await;
+    for folder in leftover_folders {
+        fs.insert_tree(folder, serde_json::json!({})).await;
+    }
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project = project::Project::test(fs.clone(), ["/other".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    multi_workspace.update(cx, |multi_workspace, _| {
+        for folder in std::iter::once(&"/project").chain(leftover_folders) {
+            multi_workspace.test_add_project_group(ProjectGroup {
+                key: ProjectGroupKey::new(None, PathList::new(&[Path::new(folder)])),
+                workspaces: Vec::new(),
+                expanded: true,
+            });
+        }
+    });
+    updated_entries(&sidebar, cx);
+    (fs, sidebar, cx)
+}
+
+async fn add_test_worktree(fs: &FakeFs, name: &str) {
+    fs.add_linked_worktree_for_repo(
+        Path::new("/project/.git"),
+        false,
+        git::repository::Worktree {
+            path: PathBuf::from(format!("/wt/{name}")),
+            ref_name: Some(format!("refs/heads/{name}").into()),
+            sha: "aaa".into(),
+            is_main: false,
+            is_bare: false,
+        },
+    )
+    .await;
+}
+
+fn save_test_thread(
+    title: &str,
+    folder: &str,
+    main_folder: &str,
+    day: u32,
+    cx: &mut TestAppContext,
+) {
+    save_thread_metadata_with_main_paths(
+        title,
+        title,
+        PathList::new(&[Path::new(folder)]),
+        PathList::new(&[Path::new(main_folder)]),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, day, 0, 0, 0).unwrap(),
+        cx,
+    );
+}
+
+#[gpui::test]
+async fn test_closed_project_lists_its_worktrees(cx: &mut TestAppContext) {
+    let (fs, sidebar, cx) = init_closed_project_test(&[], cx).await;
+    save_test_thread("Main", "/project", "/project", 1, cx);
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec![
+            "v [other]",
+            "v [project]",
+            "  v Cartella principale | main | 1",
+            "    Main",
+            "  - alfa | alfa | 0",
+        ]
+    );
+
+    // Nothing watches a closed project, so changes show when coming back to the window.
+    cx.deactivate_window();
+    add_test_worktree(&fs, "beta").await;
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_header_labels(&sidebar, cx),
+        vec!["Cartella principale", "alfa", "beta"]
+    );
+}
+
+#[gpui::test]
+async fn test_removed_worktrees_are_listed_under_their_project(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_closed_project_test(
+        &["/worktrees/project/vecchio/project", "/altro", "/estraneo"],
+        cx,
+    )
+    .await;
+    for (title, folder, day) in [
+        ("Vecchio", "/worktrees/project/vecchio/project", 3),
+        ("Altro", "/altro", 2),
+        ("Estraneo", "/estraneo", 1),
+    ] {
+        save_test_thread(title, folder, folder, day, cx);
+    }
+    // Only this archived thread remembers where `/altro` came from.
+    save_test_thread("Archiviato", "/altro", "/project", 1, cx);
+    let archived_id = test_thread_metadata("Archiviato", cx).thread_id;
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .update(cx, |store, cx| store.archive(archived_id, None, cx));
+    });
+    cx.run_until_parked();
+
+    let expected = vec![
+        "v [other]",
+        "v [project]",
+        "  - Cartella principale | main | 0",
+        "  v vecchio | ? | 1",
+        "    Vecchio",
+        "  v altro | ? | 1",
+        "    Altro",
+        "  - alfa | alfa | 0",
+        "v [estraneo]",
+        "    Estraneo",
+    ];
+    assert_eq!(worktree_rows_as_strings(&sidebar, cx), expected);
+    sidebar.read_with(cx, |sidebar, _| {
+        let removed = sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::WorktreeHeader(header) if header.is_removed => {
+                    Some(header.label.to_string())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(removed, vec!["vecchio", "altro"]);
+    });
+
+    let (key, project_key) = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::WorktreeHeader(header) if header.label.as_ref() == "vecchio" => {
+                    Some((header.key.clone(), header.project_key.clone()))
+                }
+                _ => None,
+            })
+            .expect("vecchio should have a header")
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_entry_in_worktree(&key, &project_key, window, cx);
+        assert_eq!(
+            sidebar.worktree_errors,
+            vec!["Il worktree «vecchio» è stato rimosso: non posso crearci un thread."]
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(worktree_rows_as_strings(&sidebar, cx), expected);
+}
+
+#[gpui::test]
+async fn test_open_removed_worktree_stays_under_its_project(cx: &mut TestAppContext) {
+    let folder = "/worktrees/project/vecchio/project";
+    let (fs, sidebar, cx) = init_closed_project_test(&[folder], cx).await;
+    save_test_thread("Vecchio", folder, folder, 1, cx);
+
+    let project = project::Project::test(fs.clone(), [folder.as_ref()], cx).await;
+    let multi_workspace = test_multi_workspace(&sidebar, cx);
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(project, window, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec![
+            "v [other]",
+            "v [project]",
+            "  - Cartella principale | main | 0",
+            "  v vecchio | ? | 1",
+            "    Vecchio",
+            "  - alfa | alfa | 0",
+        ]
+    );
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert_eq!(sidebar.active_project_header_position(cx), Some(1));
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(
+            entry,
+            ListEntry::Thread(thread)
+                if matches!(thread.workspace, ThreadEntryWorkspace::Open(_))
+        )));
+    });
+}
