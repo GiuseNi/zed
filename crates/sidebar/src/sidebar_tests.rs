@@ -19203,6 +19203,8 @@ async fn init_worktree_status_test(
     let main_project = main_workspace.read_with(cx, |workspace, _| workspace.project().clone());
     let main_panel = add_agent_panel(&main_workspace, cx);
 
+    // The fake gives an opened linked worktree its own repository state, without a branch.
+    fs.set_branch_name(Path::new("/wt/alfa/.git"), Some("alfa"));
     let alfa_project = project::Project::test(fs.clone(), ["/wt/alfa".as_ref()], cx).await;
     alfa_project
         .update(cx, |project, cx| project.git_scans_complete(cx))
@@ -19462,6 +19464,80 @@ async fn test_search_keeps_finished_indicator(cx: &mut TestAppContext) {
     updated_entries(&test.sidebar, cx);
     assert_eq!(
         worktree_row(&test.sidebar, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 1 | finished=1")
+    );
+}
+
+#[gpui::test]
+async fn test_collapsed_project_keeps_linked_worktree_notification(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    // A legacy thread, stored only under the folder of the linked worktree.
+    save_thread_metadata_with_main_paths(
+        "Alfa",
+        "Alfa",
+        PathList::new(&[PathBuf::from("/wt/alfa")]),
+        PathList::new(&[PathBuf::from("/wt/alfa")]),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        cx,
+    );
+    cx.run_until_parked();
+    let thread_id = cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new(Arc::from("Alfa")))
+            .map(|metadata| metadata.thread_id)
+            .expect("the thread should be stored")
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.contents.notified_threads.insert(thread_id);
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        worktree_row(&sidebar, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 1 | finished=1")
+    );
+
+    let project_key = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .expect("project should have a header")
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_collapse(&project_key, window, cx);
+    });
+    updated_entries(&sidebar, cx);
+    updated_entries(&sidebar, cx);
+    let status = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader { status, .. } => Some(*status),
+                _ => None,
+            })
+    });
+    assert_eq!(
+        status,
+        Some(StatusCounts {
+            finished: 1,
+            ..Default::default()
+        })
+    );
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_collapse(&project_key, window, cx);
+    });
+    updated_entries(&sidebar, cx);
+    assert_eq!(
+        worktree_row(&sidebar, "alfa", cx).as_deref(),
         Some("  v alfa | alfa | 1 | finished=1")
     );
 }

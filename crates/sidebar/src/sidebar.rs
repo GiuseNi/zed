@@ -2543,13 +2543,26 @@ impl Sidebar {
                 // query the store for thread IDs to count notifications and
                 // to prevent the retain below from purging them.
                 if threads.is_empty() && !notified_threads.is_empty() {
+                    // The same folders the loaded path looks up, or legacy threads would be missed.
+                    let folder_path_lists = std::iter::once(group_key.path_list().clone())
+                        .chain(
+                            group_workspaces
+                                .iter()
+                                .map(|ws| workspace_path_list(ws, cx))
+                                .filter(|path_list| !path_list.paths().is_empty()),
+                        )
+                        .chain(linked_worktree_path_lists.iter().cloned())
+                        .collect::<Vec<_>>();
                     let thread_store = ThreadMetadataStore::global(cx);
                     let store = thread_store.read(cx);
-                    let group_thread_ids = store
-                        .entries_for_main_worktree_path(group_key.path_list(), group_host)
-                        .chain(store.entries_for_path(group_key.path_list(), group_host))
-                        .map(|m| m.thread_id)
-                        .collect::<HashSet<_>>();
+                    let group_thread_ids =
+                        store
+                            .entries_for_main_worktree_path(group_key.path_list(), group_host)
+                            .chain(folder_path_lists.iter().flat_map(|path_list| {
+                                store.entries_for_path(path_list, group_host)
+                            }))
+                            .map(|m| m.thread_id)
+                            .collect::<HashSet<_>>();
                     current_thread_ids.extend(group_thread_ids.iter());
                     if !should_load_threads {
                         project_status.finished += group_thread_ids
