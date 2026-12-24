@@ -89,7 +89,7 @@ impl NotificationWatcher {
                 if let Some(body) = body {
                     notifications.push(PushNotification {
                         conversation_id: summary.id.clone(),
-                        title: format!("Zed · {}", summary.title),
+                        title: summary.title.clone(),
                         body: body.to_string(),
                     });
                 }
@@ -403,7 +403,7 @@ mod tests {
 
         let notification = PushNotification {
             conversation_id: "sessione/1".to_string(),
-            title: "Zed · Correggi il login".to_string(),
+            title: "Correggi il login".to_string(),
             body: "Chiede un permesso".to_string(),
         };
         let deliveries = push.deliveries(&notification);
@@ -445,7 +445,7 @@ mod tests {
         let plaintext = web_push_native::decrypt(delivery.request.body().clone(), &secret, &auth)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let decoded: serde_json::Value = serde_json::from_slice(&plaintext)?;
-        assert_eq!(decoded["title"], "Zed · Correggi il login");
+        assert_eq!(decoded["title"], "Correggi il login");
         assert_eq!(decoded["conversation_id"], "sessione/1");
         Ok(())
     }
@@ -534,7 +534,7 @@ mod tests {
         );
         assert_eq!(notifications.len(), 1);
         assert_eq!(notifications[0].conversation_id, "b");
-        assert_eq!(notifications[0].title, "Zed · Correggi il login");
+        assert_eq!(notifications[0].title, "Correggi il login");
         assert_eq!(notifications[0].body, "Ti fa una domanda");
 
         // Unchanged status: nothing new.

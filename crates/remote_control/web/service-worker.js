@@ -1,5 +1,9 @@
 "use strict";
 
+// Without these, a new version of this file would wait until the app is fully closed.
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
+
 // Zed sends a notification only when the page is not open, and iOS revokes subscriptions that
 // receive pushes without a visible notification, so every push is shown.
 self.addEventListener("push", (event) => {
@@ -25,18 +29,29 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const conversationId = (event.notification.data && event.notification.data.conversationId) || "";
-  const path = conversationId ? "/#/c/" + encodeURIComponent(conversationId) : "/";
-  event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windows) => {
-      for (const client of windows) {
-        if ("focus" in client) {
-          if ("navigate" in client) {
-            return client.navigate(path).then((navigated) => (navigated || client).focus());
-          }
-          return client.focus();
-        }
-      }
-      return self.clients.openWindow(path);
-    })
-  );
+  event.waitUntil(openConversation(conversationId));
 });
+
+async function openConversation(conversationId) {
+  const path = conversationId ? "/#/c/" + encodeURIComponent(conversationId) : "/";
+  if (conversationId) await rememberConversation(conversationId);
+  const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  if (!windows.length) return self.clients.openWindow(path);
+  if (conversationId) windows[0].postMessage({ openConversation: conversationId });
+  try {
+    return await windows[0].focus();
+  } catch (error) {
+    return self.clients.openWindow(path);
+  }
+}
+
+// iOS can bring the app forward on its start page, or drop the message to a suspended page, so
+// the page also looks here when it opens or comes back on screen.
+async function rememberConversation(conversationId) {
+  try {
+    const cache = await caches.open("zed-remote");
+    await cache.put("/opened-conversation", new Response(JSON.stringify({ conversationId, at: Date.now() })));
+  } catch (error) {
+    console.error("cannot remember the conversation to open", error);
+  }
+}

@@ -1827,6 +1827,32 @@ async function disableNotifications() {
   }
 }
 
+// ---- Opening a conversation from its notification ----
+
+const OPENED_CONVERSATION_MAX_AGE = 60000;
+
+async function takeOpenedConversation() {
+  if (!("caches" in window)) return null;
+  const cache = await caches.open("zed-remote");
+  const response = await cache.match("/opened-conversation");
+  if (!response) return null;
+  await cache.delete("/opened-conversation");
+  const opened = await response.json();
+  return Date.now() - opened.at < OPENED_CONVERSATION_MAX_AGE ? opened.conversationId : null;
+}
+
+// `conversationId` is known when the service worker's message arrives; the stored copy is taken
+// anyway, so it does not reopen the conversation later.
+async function openFromNotification(conversationId) {
+  if (conversationId) location.hash = "#/c/" + encodeURIComponent(conversationId);
+  try {
+    const stored = await takeOpenedConversation();
+    if (!conversationId && stored) location.hash = "#/c/" + encodeURIComponent(stored);
+  } catch (error) {
+    console.error("cannot read the conversation to open", error);
+  }
+}
+
 // ---- Routing ----
 
 function route() {
@@ -1881,10 +1907,19 @@ elements("notify-button").addEventListener("click", () => {
 window.addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) state.loopGeneration += 1;
-  else startLoop();
+  else {
+    startLoop();
+    openFromNotification(null);
+  }
 });
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    if (event.data && event.data.openConversation) openFromNotification(event.data.openConversation);
+  });
+}
 
 route();
+openFromNotification(null);
 syncNotifications();
 </script>
 </body>

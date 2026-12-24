@@ -453,10 +453,12 @@ impl RemoteControlBridge {
                 }
             }
         }
+        // Kept current even with the phone away: a tapped notification may open a conversation
+        // that started after the phone's last request.
+        hub.set_conversations(summaries);
         if !phone_active {
             return;
         }
-        hub.set_conversations(summaries);
 
         for (id, tracked) in &mut self.tracked {
             let Some(thread) = tracked.thread.upgrade() else {
