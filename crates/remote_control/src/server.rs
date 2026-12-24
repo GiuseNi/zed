@@ -525,8 +525,21 @@ fn read_json<T: serde::de::DeserializeOwned>(request: &mut Request) -> Result<T,
     serde_json::from_slice(&body).map_err(|_| error_reply(400, "Richiesta non valida."))
 }
 
+/// `worker-src` is explicit because it otherwise falls back to `script-src`, which allows only
+/// inline scripts and so blocks the service worker that notifications need.
+const PAGE_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+     img-src 'self' data:; connect-src 'self'; worker-src 'self'; base-uri 'none'; \
+     frame-ancestors 'none'";
+
 fn static_asset(request: &Request, content: &'static [u8], content_type: &'static str) -> Reply {
-    let digest = Sha256::digest(content);
+    let is_page = content_type.starts_with("text/html");
+    let mut digest = Sha256::new();
+    digest.update(content);
+    if is_page {
+        // Browsers keep the cached policy on a 304, so a new policy needs a new tag.
+        digest.update(PAGE_CONTENT_SECURITY_POLICY);
+    }
+    let digest = digest.finalize();
     let tag: String = digest
         .iter()
         .take(8)
@@ -538,12 +551,10 @@ fn static_asset(request: &Request, content: &'static [u8], content_type: &'stati
         .iter()
         .any(|header| header.field.equiv("If-None-Match") && header.value.as_str() == etag);
     let mut headers = vec![("ETag", etag), ("Cache-Control", "no-cache".to_string())];
-    if content_type.starts_with("text/html") {
+    if is_page {
         headers.push((
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-             img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
-                .to_string(),
+            PAGE_CONTENT_SECURITY_POLICY.to_string(),
         ));
     }
     Reply {
@@ -919,6 +930,34 @@ mod tests {
         let (status, body) = get(port, "/service-worker.js", None)?;
         assert_eq!(status, 200);
         assert!(body.contains("push"));
+        Ok(())
+    }
+
+    #[test]
+    fn page_policy_allows_the_service_worker() -> Result<()> {
+        let (fixture, _receiver) = fixture(47406)?;
+        let mut stream = TcpStream::connect(("127.0.0.1", fixture.server.port()))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut policy = None;
+        for line in BufReader::new(stream).lines() {
+            let line = line?;
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-security-policy")
+            {
+                policy = Some(value.trim().to_string());
+            }
+        }
+        let policy = policy.context("missing content security policy")?;
+        assert!(
+            policy
+                .split(';')
+                .any(|directive| directive.trim() == "worker-src 'self'"),
+            "{policy}"
+        );
         Ok(())
     }
 
