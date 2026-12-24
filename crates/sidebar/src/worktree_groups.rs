@@ -1,7 +1,11 @@
 use chrono::{DateTime, Utc};
+use git::repository::Worktree;
 use gpui::SharedString;
+use itertools::Itertools as _;
 use remote::RemoteConnectionOptions;
 use std::cmp::Reverse;
+use std::collections::HashSet;
+use std::path::Path;
 use ui::AgentThreadStatus;
 use util::path_list::PathList;
 
@@ -43,6 +47,34 @@ impl StatusCounts {
 pub(crate) struct WorktreeRows<T> {
     pub(crate) folder_paths: PathList,
     pub(crate) rows: Vec<T>,
+}
+
+pub(crate) fn known_worktrees(
+    main_paths: &PathList,
+    open_folder_paths: &[PathList],
+    linked_worktrees: &[Worktree],
+    reported_worktrees: &[Worktree],
+) -> Vec<PathList> {
+    let bare_paths = reported_worktrees
+        .iter()
+        .filter(|worktree| worktree.is_bare)
+        .map(|worktree| worktree.path.as_path())
+        .collect::<HashSet<&Path>>();
+    let linked_folder_paths = linked_worktrees
+        .iter()
+        .map(|worktree| PathList::new(std::slice::from_ref(&worktree.path)));
+    std::iter::once(main_paths.clone())
+        .chain(open_folder_paths.iter().cloned())
+        .chain(linked_folder_paths)
+        .filter(|folder_paths| {
+            !folder_paths.paths().is_empty()
+                && !folder_paths
+                    .paths()
+                    .iter()
+                    .any(|path| bare_paths.contains(path.as_path()))
+        })
+        .unique()
+        .collect()
 }
 
 pub(crate) fn group_by_worktree<T>(
@@ -227,6 +259,41 @@ mod tests {
                 finished: 1,
                 running: 1,
             }
+        );
+    }
+
+    fn worktree(path: &str, is_bare: bool) -> Worktree {
+        Worktree {
+            path: path.into(),
+            ref_name: None,
+            sha: "aaa".into(),
+            is_main: false,
+            is_bare,
+        }
+    }
+
+    #[test]
+    fn test_bare_repository_is_not_listed_as_worktree() {
+        let linked_worktrees = [worktree("/bare", true), worktree("/wt/alfa", false)];
+        assert_eq!(
+            known_worktrees(
+                &paths("/project"),
+                &[paths("/project"), paths("/bare")],
+                &linked_worktrees,
+                &linked_worktrees,
+            ),
+            vec![paths("/project"), paths("/wt/alfa")]
+        );
+
+        // A bare main folder is only reported by repositories of the other worktrees.
+        assert_eq!(
+            known_worktrees(
+                &paths("/project"),
+                &[paths("/wt/alfa"), PathList::new(&["/project", "/other"])],
+                &[worktree("/wt/beta", false)],
+                &[worktree("/project", true), worktree("/wt/beta", false)],
+            ),
+            vec![paths("/wt/alfa"), paths("/wt/beta")]
         );
     }
 

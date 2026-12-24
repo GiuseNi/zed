@@ -9569,7 +9569,11 @@ async fn test_clicking_worktree_thread_opens_workspace_when_none_exists(cx: &mut
     // Focus the sidebar and select the worktree thread.
     focus_sidebar(&sidebar, cx);
     sidebar.update_in(cx, |sidebar, _window, _cx| {
-        sidebar.selection = Some(1); // index 0 is header, 1 is the thread
+        sidebar.selection = sidebar
+            .contents
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, ListEntry::Thread(_)));
     });
 
     // Confirm to open the worktree thread.
@@ -9656,7 +9660,11 @@ async fn test_clicking_worktree_thread_does_not_briefly_render_as_separate_proje
 
     focus_sidebar(&sidebar, cx);
     sidebar.update_in(cx, |sidebar, _window, _cx| {
-        sidebar.selection = Some(1); // index 0 is header, 1 is the thread
+        sidebar.selection = sidebar
+            .contents
+            .entries
+            .iter()
+            .position(|entry| matches!(entry, ListEntry::Thread(_)));
     });
 
     let assert_sidebar_state = |sidebar: &mut Sidebar, _cx: &mut Context<Sidebar>| {
@@ -18842,15 +18850,7 @@ async fn test_worktree_headers_group_threads(cx: &mut TestAppContext) {
 
     assert_eq!(
         worktree_rows_as_strings(&sidebar, cx),
-        vec![
-            "v [project]",
-            "  v Cartella principale | main | 1",
-            "    Main",
-            "  v beta | nessun branch | 1",
-            "    Beta",
-            "  v alfa | alfa | 1",
-            "    Alfa",
-        ]
+        WORKTREE_TEST_ROWS.to_vec()
     );
 }
 
@@ -18967,4 +18967,97 @@ async fn test_terminals_are_grouped_by_worktree(cx: &mut TestAppContext) {
             "    Terminale",
         ]
     );
+}
+
+#[gpui::test]
+async fn test_empty_worktrees_are_listed_last(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_thread_metadata_with_main_paths(
+        "Main",
+        "Main",
+        PathList::new(&[PathBuf::from("/project")]),
+        PathList::new(&[PathBuf::from("/project")]),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        cx,
+    );
+    cx.run_until_parked();
+
+    let expected = vec![
+        "v [project]",
+        "  v Cartella principale | main | 1",
+        "    Main",
+        "  - alfa | alfa | 0",
+        "  - beta | nessun branch | 0",
+    ];
+    assert_eq!(worktree_rows_as_strings(&sidebar, cx), expected);
+
+    let alfa_key = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::WorktreeHeader(header) if header.label.as_ref() == "alfa" => {
+                    Some(header.key.clone())
+                }
+                _ => None,
+            })
+            .expect("alfa should have a header")
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.toggle_worktree_collapse(&alfa_key, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(worktree_rows_as_strings(&sidebar, cx), expected);
+}
+
+#[gpui::test]
+async fn test_empty_main_folder_stays_first(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_thread_metadata_with_main_paths(
+        "Alfa",
+        "Alfa",
+        PathList::new(&[PathBuf::from("/wt/alfa")]),
+        PathList::new(&[PathBuf::from("/project")]),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        cx,
+    );
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx)
+            .get(1)
+            .map(String::as_str),
+        Some("  - Cartella principale | main | 0")
+    );
+}
+
+#[gpui::test]
+async fn test_worktree_added_and_removed_updates_list(cx: &mut TestAppContext) {
+    let (fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    let gamma_row = "  - gamma | gamma | 0".to_string();
+    assert!(!worktree_rows_as_strings(&sidebar, cx).contains(&gamma_row));
+
+    fs.add_linked_worktree_for_repo(
+        Path::new("/project/.git"),
+        true,
+        git::repository::Worktree {
+            path: PathBuf::from("/wt/gamma"),
+            ref_name: Some("refs/heads/gamma".into()),
+            sha: "ccc".into(),
+            is_main: false,
+            is_bare: false,
+        },
+    )
+    .await;
+    cx.run_until_parked();
+
+    assert!(worktree_rows_as_strings(&sidebar, cx).contains(&gamma_row));
+
+    fs.remove_worktree_for_repo(Path::new("/project/.git"), true, "refs/heads/gamma")
+        .await;
+    cx.run_until_parked();
+
+    assert!(!worktree_rows_as_strings(&sidebar, cx).contains(&gamma_row));
 }

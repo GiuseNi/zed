@@ -84,7 +84,7 @@ use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, OpenRecent};
 use zed_actions::agents_sidebar::{FocusSidebarFilter, ToggleThreadSwitcher};
 
 use crate::worktree_groups::{
-    StatusCounts, WorktreeBranch, WorktreeKey, WorktreeRows, group_by_worktree,
+    StatusCounts, WorktreeBranch, WorktreeKey, WorktreeRows, group_by_worktree, known_worktrees,
 };
 
 use crate::thread_switcher::{
@@ -444,6 +444,10 @@ impl WorktreeHeader {
 struct WorktreeGrouping<'a> {
     project_key: &'a ProjectGroupKey,
     branch_by_path: &'a HashMap<PathBuf, WorktreeBranch>,
+    branch_names: &'a HashMap<PathBuf, SharedString>,
+    main_path_by_folder: &'a HashMap<PathBuf, PathBuf>,
+    /// Listed even without rows.
+    known_worktrees: Vec<PathList>,
     collapsed_worktrees: &'a HashSet<WorktreeKey>,
     show_collapsed_rows: bool,
 }
@@ -453,15 +457,15 @@ impl WorktreeGrouping<'_> {
         let label = if group.folder_paths == *self.project_key.path_list() {
             SharedString::from("Cartella principale")
         } else {
-            let worktrees = group
-                .rows
-                .first()
-                .map(|row| match row {
-                    ListEntry::Thread(thread) => thread.worktrees.as_slice(),
-                    ListEntry::Terminal(terminal) => terminal.worktrees.as_slice(),
-                    ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => &[],
-                })
-                .unwrap_or_default();
+            let empty_worktree_info;
+            let worktrees = match group.rows.first() {
+                Some(ListEntry::Thread(thread)) => thread.worktrees.as_slice(),
+                Some(ListEntry::Terminal(terminal)) => terminal.worktrees.as_slice(),
+                Some(ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_)) | None => {
+                    empty_worktree_info = self.worktree_info(&group.folder_paths);
+                    empty_worktree_info.as_slice()
+                }
+            };
             let mut names = worktrees
                 .iter()
                 .filter_map(|worktree| worktree.worktree_name.as_ref())
@@ -508,6 +512,24 @@ impl WorktreeGrouping<'_> {
             header.tooltip = format!("{branch_label}\n{}", header.tooltip).into();
         }
         header
+    }
+
+    fn worktree_info(&self, folder_paths: &PathList) -> Vec<ThreadItemWorktreeInfo> {
+        // Linked worktrees that aren't open only come from single-folder projects.
+        let only_main_path = match self.project_key.path_list().paths() {
+            [main_path] => Some(main_path),
+            _ => None,
+        };
+        let mut worktree_paths = WorktreePaths::default();
+        for folder_path in folder_paths.ordered_paths() {
+            let main_path = self
+                .main_path_by_folder
+                .get(folder_path)
+                .or(only_main_path)
+                .unwrap_or(folder_path);
+            worktree_paths.add_path(main_path, folder_path);
+        }
+        worktree_info_from_thread_paths(&worktree_paths, self.branch_names)
     }
 }
 
@@ -687,23 +709,54 @@ fn find_workspace_for_thread(
         .cloned()
 }
 
-fn linked_worktree_path_lists_for_workspaces(
+fn linked_worktrees_for_workspaces(
     workspaces: &[Entity<Workspace>],
     cx: &App,
-) -> Vec<PathList> {
-    let mut linked_worktree_paths = Vec::new();
+) -> Vec<git::repository::Worktree> {
+    let mut linked_worktrees = Vec::new();
     for workspace in workspaces {
         if workspace.read(cx).visible_worktrees(cx).count() != 1 {
             continue;
         }
         for snapshot in root_repository_snapshots(workspace, cx) {
-            linked_worktree_paths.extend(
-                snapshot.linked_worktrees().iter().map(|linked_worktree| {
-                    PathList::new(std::slice::from_ref(&linked_worktree.path))
-                }),
-            );
+            linked_worktrees.extend(snapshot.linked_worktrees().iter().cloned());
         }
     }
+    linked_worktrees
+}
+
+fn known_worktree_paths(
+    group_key: &ProjectGroupKey,
+    workspaces: &[Entity<Workspace>],
+    cx: &App,
+) -> Vec<PathList> {
+    let open_folder_paths = workspaces
+        .iter()
+        .map(|workspace| workspace_path_list(workspace, cx))
+        .collect::<Vec<_>>();
+    let mut reported_worktrees = Vec::new();
+    for workspace in workspaces {
+        let project = workspace.read(cx).project().read(cx);
+        for repository in project.repositories(cx).values() {
+            reported_worktrees.extend(repository.read(cx).linked_worktrees().iter().cloned());
+        }
+    }
+    known_worktrees(
+        group_key.path_list(),
+        &open_folder_paths,
+        &linked_worktrees_for_workspaces(workspaces, cx),
+        &reported_worktrees,
+    )
+}
+
+fn linked_worktree_path_lists_for_workspaces(
+    workspaces: &[Entity<Workspace>],
+    cx: &App,
+) -> Vec<PathList> {
+    let mut linked_worktree_paths = linked_worktrees_for_workspaces(workspaces, cx)
+        .iter()
+        .map(|linked_worktree| PathList::new(std::slice::from_ref(&linked_worktree.path)))
+        .collect::<Vec<_>>();
 
     linked_worktree_paths.sort_by(|a, b| a.paths()[0].cmp(&b.paths()[0]));
     linked_worktree_paths
@@ -1305,9 +1358,15 @@ impl Sidebar {
         self.serialize(cx);
     }
 
+    fn is_empty_worktree(&self, key: &WorktreeKey) -> bool {
+        self.contents.entries.iter().any(|entry| {
+            matches!(entry, ListEntry::WorktreeHeader(header) if header.key == *key && header.is_empty())
+        })
+    }
+
     fn toggle_worktree_collapse(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) {
         // A search shows matching rows regardless, so the toggle would have no visible effect.
-        if self.has_filter_query(cx) {
+        if self.has_filter_query(cx) || self.is_empty_worktree(key) {
             return;
         }
         let is_collapsed = self.is_worktree_collapsed(key);
@@ -1806,33 +1865,41 @@ impl Sidebar {
         let path_detail_map: HashMap<PathBuf, usize> =
             all_paths.into_iter().zip(path_details).collect();
 
-        let mut branch_by_path: HashMap<PathBuf, WorktreeBranch> = HashMap::new();
+        let mut repository_snapshots = Vec::new();
         for ws in &workspaces {
             let project = ws.read(cx).project().read(cx);
-            for repo in project.repositories(cx).values() {
-                let snapshot = repo.read(cx).snapshot();
-                let branch = match &snapshot.branch {
-                    Some(branch) => Some(WorktreeBranch::Named(SharedString::from(
-                        Arc::<str>::from(branch.name()),
-                    ))),
-                    // Without a head commit the repository may still be loading.
-                    None => snapshot
-                        .head_commit
-                        .is_some()
-                        .then_some(WorktreeBranch::Detached),
-                };
-                if let Some(branch) = branch {
-                    branch_by_path.insert(snapshot.work_directory_abs_path.to_path_buf(), branch);
-                }
-                for linked_wt in snapshot.linked_worktrees() {
-                    let branch = match linked_wt.branch_name() {
-                        Some(name) => {
-                            WorktreeBranch::Named(SharedString::from(Arc::<str>::from(name)))
-                        }
-                        None => WorktreeBranch::Detached,
-                    };
-                    branch_by_path.insert(linked_wt.path.clone(), branch);
-                }
+            repository_snapshots.extend(
+                project
+                    .repositories(cx)
+                    .values()
+                    .map(|repo| repo.read(cx).snapshot()),
+            );
+        }
+        let mut branch_by_path: HashMap<PathBuf, WorktreeBranch> = HashMap::new();
+        for linked_wt in repository_snapshots
+            .iter()
+            .flat_map(|snapshot| snapshot.linked_worktrees())
+        {
+            let branch = match linked_wt.branch_name() {
+                Some(name) => WorktreeBranch::Named(SharedString::from(Arc::<str>::from(name))),
+                None => WorktreeBranch::Detached,
+            };
+            branch_by_path.insert(linked_wt.path.clone(), branch);
+        }
+        // Applied last so that a repository's own state wins over what others list for its path.
+        for snapshot in &repository_snapshots {
+            let branch = match &snapshot.branch {
+                Some(branch) => Some(WorktreeBranch::Named(SharedString::from(Arc::<str>::from(
+                    branch.name(),
+                )))),
+                // Without a head commit the repository may still be loading.
+                None => snapshot
+                    .head_commit
+                    .is_some()
+                    .then_some(WorktreeBranch::Detached),
+            };
+            if let Some(branch) = branch {
+                branch_by_path.insert(snapshot.work_directory_abs_path.to_path_buf(), branch);
             }
         }
         let branch_names: HashMap<PathBuf, SharedString> = branch_by_path
@@ -2220,16 +2287,40 @@ impl Sidebar {
             let has_threads = has_visible_rows || has_stored_thread_rows;
 
             // Decided before search filtering, so that headers don't come and go while typing.
-            let has_worktree_headers = terminals
+            let known_worktrees = known_worktree_paths(group_key, group_workspaces, cx);
+            let has_worktree_headers = known_worktrees
                 .iter()
-                .map(|terminal| terminal.metadata.folder_paths())
+                .chain(
+                    terminals
+                        .iter()
+                        .map(|terminal| terminal.metadata.folder_paths()),
+                )
                 .chain(threads.iter().map(|thread| thread.metadata.folder_paths()))
                 .unique()
                 .nth(1)
                 .is_some();
+            let main_path_by_folder = group_workspaces
+                .iter()
+                .flat_map(|ws| {
+                    ws.read(cx)
+                        .project()
+                        .read(cx)
+                        .worktree_paths(cx)
+                        .ordered_pairs()
+                        .map(|(main_path, folder_path)| (folder_path.clone(), main_path.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<HashMap<_, _>>();
             let worktree_grouping = has_worktree_headers.then(|| WorktreeGrouping {
                 project_key: group_key,
                 branch_by_path: &branch_by_path,
+                branch_names: &branch_names,
+                main_path_by_folder: &main_path_by_folder,
+                known_worktrees: if query.is_empty() {
+                    known_worktrees
+                } else {
+                    Vec::new()
+                },
                 collapsed_worktrees: &self.collapsed_worktrees,
                 show_collapsed_rows: !query.is_empty(),
             });
@@ -2698,7 +2789,8 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let has_filter = self.has_filter_query(cx);
-        let is_collapsed = !has_filter && self.is_worktree_collapsed(&header.key);
+        let can_collapse = !has_filter && !header.is_empty();
+        let is_collapsed = can_collapse && self.is_worktree_collapsed(&header.key);
         let disclosure_icon = if is_collapsed {
             IconName::ChevronRight
         } else {
@@ -2723,27 +2815,38 @@ impl Sidebar {
                     this.border_color(gpui::transparent_black())
                 }
             })
-            .when(!has_filter, |this| {
+            .when(can_collapse, |this| {
                 this.cursor_pointer()
                     .hover(|style| style.bg(color.ghost_element_hover))
             })
-            .when(!has_filter && !header.is_empty(), |this| {
+            .when(can_collapse, |this| {
                 this.child(
-                    Icon::new(disclosure_icon)
-                        .size(IconSize::Small)
-                        .color(Color::Muted),
+                    div().flex_none().child(
+                        Icon::new(disclosure_icon)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    ),
                 )
             })
             .child(
-                HighlightedLabel::new(header.label.clone(), header.label_highlights.clone())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
+                div().min_w_0().child(
+                    HighlightedLabel::new(header.label.clone(), header.label_highlights.clone())
+                        .size(LabelSize::Small)
+                        .color(if header.is_empty() {
+                            Color::Placeholder
+                        } else {
+                            Color::Muted
+                        })
+                        .truncate(),
+                ),
             )
             .when(is_collapsed, |this| {
                 this.child(
-                    Label::new(header.entry_count.to_string())
-                        .size(LabelSize::Small)
-                        .color(Color::Placeholder),
+                    div().flex_none().child(
+                        Label::new(header.entry_count.to_string())
+                            .size(LabelSize::Small)
+                            .color(Color::Placeholder),
+                    ),
                 )
             })
             .child(h_flex().flex_1().min_w_0().justify_end().when_some(
@@ -6430,7 +6533,7 @@ impl Sidebar {
         };
         let groups = group_by_worktree(
             row_entries,
-            &[],
+            &grouping.known_worktrees,
             grouping.project_key.path_list(),
             folder_paths,
             display_time,
