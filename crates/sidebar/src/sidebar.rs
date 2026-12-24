@@ -438,6 +438,8 @@ enum ListEntry {
 const DETACHED_BRANCH_LABEL: &str = "nessun branch";
 /// Lines up the rows of a worktree with its name: the header's padding, disclosure icon and gap.
 const WORKTREE_ROW_INDENT: Rems = rems(0.5 + 0.875 + 0.25);
+/// Shared by the buttons of a worktree's header and by the room kept for the missing ones.
+const WORKTREE_BUTTON_WIDTH: Rems = rems(1.375);
 const REMOVED_WORKTREE_LABEL: &str = "rimosso";
 const ARCHIVING_WORKTREE_LABEL: &str = "archiviazione…";
 const MAX_LISTED_IGNORED_PATHS: usize = 10;
@@ -3472,17 +3474,8 @@ impl Sidebar {
                     cx,
                 );
                 // Decided before search filtering, so that headers don't come and go while typing.
-                let has_worktree_headers = known_worktrees
-                    .iter()
-                    .chain(
-                        terminals
-                            .iter()
-                            .map(|terminal| terminal.metadata.folder_paths()),
-                    )
-                    .chain(threads.iter().map(|thread| thread.metadata.folder_paths()))
-                    .unique()
-                    .nth(1)
-                    .is_some();
+                // A project with no rows and no other worktree would only show an empty main folder.
+                let has_worktree_headers = has_visible_rows || known_worktrees.len() > 1;
                 has_worktree_headers.then(|| WorktreeGrouping {
                     project_key: group_key,
                     branch_by_path: &branch_by_path,
@@ -4015,6 +4008,7 @@ impl Sidebar {
         let group_name = SharedString::from(format!("worktree-header-group-{ix}"));
         let new_thread_button = IconButton::new(("worktree-new-thread", ix), IconName::Plus)
             .icon_size(IconSize::Small)
+            .width(WORKTREE_BUTTON_WIDTH)
             .tooltip(Tooltip::text(format!("Nuovo thread in {}", header.label)))
             .when(!header.is_empty(), |this| {
                 this.visible_on_hover(&group_name)
@@ -4117,28 +4111,35 @@ impl Sidebar {
                     })
                 }
             }))
-            .when_some(menu, |this, menu| {
-                this.child(div().flex_none().child(menu).on_mouse_down(
-                    gpui::MouseButton::Left,
-                    |_, _, cx| {
-                        cx.stop_propagation();
-                    },
-                ))
-            })
+            // Both buttons keep their room even when missing, to line up the branches.
+            .child(
+                div()
+                    .flex_none()
+                    .w(WORKTREE_BUTTON_WIDTH)
+                    .when_some(menu, |this, menu| {
+                        this.child(menu)
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                    }),
+            )
             .when_some(menu_handle, |this, menu_handle| {
                 this.on_mouse_down(gpui::MouseButton::Right, move |_, window, cx| {
                     cx.stop_propagation();
                     menu_handle.toggle(window, cx);
                 })
             })
-            .when(!header.is_removed && !is_archiving, |this| {
-                this.child(div().flex_none().child(new_thread_button).on_mouse_down(
-                    gpui::MouseButton::Left,
-                    |_, _, cx| {
-                        cx.stop_propagation();
-                    },
-                ))
-            })
+            .child(div().flex_none().w(WORKTREE_BUTTON_WIDTH).when(
+                !header.is_removed && !is_archiving,
+                |this| {
+                    this.child(new_thread_button).on_mouse_down(
+                        gpui::MouseButton::Left,
+                        |_, _, cx| {
+                            cx.stop_propagation();
+                        },
+                    )
+                },
+            ))
             .tooltip(Tooltip::text(header.tooltip.clone()))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_worktree_header(&key, &project_key, window, cx);
@@ -4164,6 +4165,7 @@ impl Sidebar {
             .trigger(
                 IconButton::new(("worktree-menu-trigger", ix), IconName::Ellipsis)
                     .icon_size(IconSize::Small)
+                    .width(WORKTREE_BUTTON_WIDTH)
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                     .when(!is_menu_open, |this| this.visible_on_hover(group_name)),
             )
@@ -4257,14 +4259,12 @@ impl Sidebar {
 
         let label = if highlight_positions.is_empty() {
             Label::new(label.clone())
-                .size(LabelSize::Large)
                 .weight(FontWeight::SEMIBOLD)
                 .when(!is_active, |this| this.color(Color::Muted))
                 .when(!fades_label, |this| this.truncate())
                 .into_any_element()
         } else {
             HighlightedLabel::new(label.clone(), highlight_positions.to_vec())
-                .size(LabelSize::Large)
                 .weight(FontWeight::SEMIBOLD)
                 .when(!is_active, |this| this.color(Color::Muted))
                 .when(!fades_label, |this| this.truncate())
@@ -9230,7 +9230,7 @@ impl Sidebar {
         });
     }
 
-    /// The worktree of the selected row, if its project lists worktrees.
+    /// The worktree of the selected row, if it isn't a project header.
     fn selected_worktree(&self) -> Option<(WorktreeKey, ProjectGroupKey)> {
         let ix = self.selection?;
         self.contents

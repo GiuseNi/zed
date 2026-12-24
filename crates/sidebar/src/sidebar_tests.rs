@@ -2847,6 +2847,9 @@ async fn test_keyboard_select_next_and_previous(cx: &mut TestAppContext) {
     cx.dispatch_action(SelectNext);
     assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(3));
 
+    cx.dispatch_action(SelectNext);
+    assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(4));
+
     // At the end, wraps back to first entry
     cx.dispatch_action(SelectNext);
     assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(0));
@@ -2858,8 +2861,13 @@ async fn test_keyboard_select_next_and_previous(cx: &mut TestAppContext) {
     assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(2));
     cx.dispatch_action(SelectNext);
     assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(3));
+    cx.dispatch_action(SelectNext);
+    assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(4));
 
     // Move back up
+    cx.dispatch_action(SelectPrevious);
+    assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(3));
+
     cx.dispatch_action(SelectPrevious);
     assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(2));
 
@@ -2889,7 +2897,7 @@ async fn test_keyboard_select_first_and_last(cx: &mut TestAppContext) {
 
     // SelectLast jumps to the end
     cx.dispatch_action(SelectLast);
-    assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(3));
+    assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(4));
 
     // SelectFirst jumps to the beginning
     cx.dispatch_action(SelectFirst);
@@ -6413,7 +6421,7 @@ async fn test_escape_from_search_focuses_first_thread(cx: &mut TestAppContext) {
     cx.dispatch_action(Cancel);
     cx.run_until_parked();
     sidebar.update_in(cx, |sidebar, window, cx| {
-        assert_eq!(sidebar.selection, Some(1));
+        assert_eq!(sidebar.selection, Some(2));
         assert!(sidebar.focus_handle.is_focused(window));
         assert!(!sidebar.filter_editor.read(cx).is_focused(window));
     });
@@ -6787,12 +6795,12 @@ async fn test_confirm_on_historical_thread_activates_workspace(cx: &mut TestAppC
         workspace_1
     );
 
-    // Confirm on the historical (non-live) thread at index 1.
+    // Confirm on the historical (non-live) thread at index 2, below the main folder's header.
     // Before a previous fix, the workspace field was Option<usize> and
     // historical threads had None, so activate_thread early-returned
     // without switching the workspace.
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.selection = Some(1);
+        sidebar.selection = Some(2);
         sidebar.confirm(&Confirm, window, cx);
     });
     cx.run_until_parked();
@@ -6968,7 +6976,7 @@ async fn test_confirm_on_historical_thread_in_new_project_group_opens_real_threa
     );
 
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.selection = Some(2);
+        sidebar.selection = Some(3);
         sidebar.confirm(&Confirm, window, cx);
     });
 
@@ -18994,7 +19002,7 @@ async fn test_worktree_headers_group_threads(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_single_worktree_project_has_no_worktree_header(cx: &mut TestAppContext) {
+async fn test_single_worktree_project_has_a_worktree_header(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree("/project", serde_json::json!({ ".git": {}, "src": {} }))
@@ -19012,7 +19020,55 @@ async fn test_single_worktree_project_has_no_worktree_header(cx: &mut TestAppCon
 
     assert_eq!(
         worktree_rows_as_strings(&sidebar, cx),
-        vec!["v [project]", "    Main"]
+        vec![
+            "v [project]",
+            "  v Cartella principale | main | 1",
+            "    Main",
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_project_without_git_has_a_worktree_header(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", serde_json::json!({ "src": {} }))
+        .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec!["v [project]"],
+        "a project without threads has nothing to group"
+    );
+
+    save_named_thread_metadata("main", "Main", &project, cx).await;
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec!["v [project]", "  v Cartella principale | ? | 1", "    Main",]
+    );
+
+    let key = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::WorktreeHeader(header) => Some(header.key.clone()),
+                _ => None,
+            })
+            .expect("the main folder should have a header")
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.toggle_worktree_collapse(&key, cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec!["v [project]", "  > Cartella principale | ? | 1"]
     );
 }
 
