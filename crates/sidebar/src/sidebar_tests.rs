@@ -19652,14 +19652,18 @@ async fn test_confirm_on_empty_worktree_opens_it(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn test_create_thread_in_missing_worktree_shows_error(cx: &mut TestAppContext) {
-    let (fs, sidebar, cx) = init_worktree_agent_sidebar_test(cx).await;
-    let main_workspace = sidebar
-        .read_with(cx, |sidebar, cx| sidebar.active_workspace(cx))
-        .expect("there should be an active workspace");
-    let main_panel = add_agent_panel(&main_workspace, cx);
+    let (test, cx) = init_worktree_status_test(cx).await;
+    // Not the main folder, which is what opening a missing worktree falls back to.
+    test.multi_workspace
+        .update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.activate(test.alfa_workspace.clone(), None, window, cx);
+        });
+    let fs = test
+        .main_project
+        .read_with(cx, |project, _| project.fs().clone());
     // Only the checkout goes: git keeps listing the worktree, as after deleting it by hand.
     fs.remove_dir(
-        Path::new("/wt/alfa"),
+        Path::new("/wt/beta"),
         fs::RemoveOptions {
             recursive: true,
             ignore_if_not_exists: false,
@@ -19674,28 +19678,65 @@ async fn test_create_thread_in_missing_worktree_shows_error(cx: &mut TestAppCont
         let toast_count = toast_count.clone();
         cx.observe_new(move |_: &mut StatusToast, _, _| toast_count.set(toast_count.get() + 1))
     });
-    let draft_before = main_panel.read_with(cx, |panel, cx| panel.active_thread_id(cx));
+    let drafts = |cx: &mut gpui::VisualTestContext| {
+        [&test.main_panel, &test.alfa_panel]
+            .map(|panel| panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)))
+    };
+    let drafts_before = drafts(cx);
 
-    confirm_on_test_worktree(&sidebar, "alfa", cx);
+    confirm_on_test_worktree(&test.sidebar, "beta", cx);
 
     assert_eq!(toast_count.get(), 1);
-    assert_eq!(
-        active_workspace_paths(&sidebar, cx),
-        Some(PathList::new(&[PathBuf::from("/project")]))
-    );
-    assert_eq!(
-        main_panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
-        draft_before
-    );
-    assert_eq!(
-        worktree_rows_as_strings(&sidebar, cx),
-        vec![
-            "v [project]",
-            "  - Cartella principale | main | 0",
-            "  - alfa | alfa | 0",
-            "  - beta | nessun branch | 0",
-        ]
-    );
+    test.sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(
+            sidebar.worktree_errors,
+            vec!["La cartella del worktree «beta» non esiste più."]
+        );
+    });
+    test.multi_workspace.read_with(cx, |multi_workspace, _| {
+        assert_eq!(multi_workspace.workspace(), &test.alfa_workspace);
+        assert_eq!(multi_workspace.workspaces().count(), 2);
+    });
+    assert_eq!(drafts(cx), drafts_before);
+}
+
+#[gpui::test]
+async fn test_new_thread_in_group_uses_selected_worktree(cx: &mut TestAppContext) {
+    let (test, cx) = init_worktree_status_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    focus_sidebar(&test.sidebar, cx);
+    test.sidebar.update(cx, |sidebar, _| {
+        sidebar.selection = sidebar.contents.entries.iter().position(|entry| {
+            matches!(entry, ListEntry::Thread(thread)
+                if thread.metadata.display_title().to_string() == "Alfa")
+        });
+        assert!(sidebar.selection.is_some(), "Alfa should have a row");
+    });
+    test.multi_workspace.read_with(cx, |multi_workspace, _| {
+        assert_ne!(multi_workspace.workspace(), &test.alfa_workspace);
+    });
+
+    cx.dispatch_action(NewThreadInGroup);
+    cx.run_until_parked();
+
+    test.multi_workspace.read_with(cx, |multi_workspace, _| {
+        assert_eq!(multi_workspace.workspace(), &test.alfa_workspace);
+    });
+    let draft_id = test
+        .alfa_panel
+        .read_with(cx, |panel, cx| panel.active_thread_id(cx));
+    test.sidebar.read_with(cx, |sidebar, _| {
+        assert!(
+            matches!(
+                &sidebar.active_entry,
+                Some(ActiveEntry::Thread { thread_id, workspace, .. })
+                    if Some(*thread_id) == draft_id && *workspace == test.alfa_workspace
+            ),
+            "unexpected active entry: {:?}",
+            sidebar.active_entry
+        );
+    });
 }
 
 #[gpui::test]

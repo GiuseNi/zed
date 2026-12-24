@@ -1175,13 +1175,21 @@ async fn open_worktree_workspace(
 ) -> anyhow::Result<Option<Entity<Workspace>>> {
     // `find_or_create_workspace` silently opens the main folder instead of a missing one, and a
     // thread created there would edit the wrong branch.
-    if key.host.is_none() {
-        for path in key.folder_paths.paths() {
+    let folder_paths = if key.host.is_none() {
+        // A local workspace gets canonical paths, which git may spell differently. Looking them up
+        // finds the workspace a previous request opened.
+        let mut canonical_paths = Vec::new();
+        for path in key.folder_paths.ordered_paths() {
             if fs.metadata(path).await?.is_none() {
                 return Ok(None);
             }
+            let canonical_path = fs.canonicalize(path).await.log_err();
+            canonical_paths.push(canonical_path.unwrap_or_else(|| path.clone()));
         }
-    }
+        PathList::new(&canonical_paths)
+    } else {
+        key.folder_paths.clone()
+    };
 
     let (open_task, modal_workspace) = sidebar.update_in(cx, |sidebar, window, cx| {
         let multi_workspace = sidebar
@@ -1190,9 +1198,10 @@ async fn open_worktree_workspace(
             .ok_or_else(|| anyhow::anyhow!("la finestra è stata chiusa"))?;
         let active_workspace = multi_workspace.read(cx).workspace().clone();
         let modal_workspace = active_workspace.clone();
+        let requested_paths = folder_paths.clone();
         let open_task = multi_workspace.update(cx, |multi_workspace, cx| {
             multi_workspace.find_or_create_workspace(
-                key.folder_paths.clone(),
+                requested_paths,
                 key.host.clone(),
                 Some(project_key),
                 |options, window, cx| connect_remote(active_workspace, options, window, cx),
@@ -1213,17 +1222,33 @@ async fn open_worktree_workspace(
     // The same fallback can't be checked up front on a remote host.
     let opened_paths =
         workspace.read_with(cx, |workspace, cx| PathList::new(&workspace.root_paths(cx)));
-    if opened_paths != key.folder_paths {
+    if opened_paths != folder_paths {
         return Ok(None);
     }
 
-    // A new workspace has no agent panel until its panels have loaded.
-    let panels_task = workspace.update(cx, |workspace, _cx| workspace.take_panels_task());
-    if let Some(panels_task) = panels_task {
-        panels_task.await.log_err();
-    }
-
     Ok(Some(workspace))
+}
+
+/// A new workspace has no agent panel until its panels have loaded, and creating an entry without
+/// one does nothing.
+async fn wait_for_agent_panel(
+    workspace: Entity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<Entity<Workspace>> {
+    let panels_task = workspace.update(cx, |workspace, _cx| workspace.take_panels_task());
+    let panels_result = match panels_task {
+        Some(panels_task) => panels_task.await,
+        None => Ok(()),
+    };
+    // A panel that fails to load is only logged by the app, so the task can succeed without it.
+    if workspace.read_with(cx, |workspace, cx| {
+        workspace.panel::<AgentPanel>(cx).is_some()
+    }) {
+        panels_result.log_err();
+        return Ok(workspace);
+    }
+    panels_result?;
+    Err(anyhow::anyhow!("il pannello dell'agente non è disponibile"))
 }
 
 // Per-project-group cache of the remote default branch, used to populate the
@@ -1307,6 +1332,9 @@ pub struct Sidebar {
     view: SidebarView,
     restoring_tasks: HashMap<agent_ui::ThreadId, Task<()>>,
     opening_worktrees: HashMap<WorktreeKey, Task<()>>,
+    /// The text of a toast can't be read back.
+    #[cfg(test)]
+    worktree_errors: Vec<String>,
     recent_projects_popover_handle: PopoverMenuHandle<SidebarRecentProjects>,
     project_header_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
     project_header_new_thread_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
@@ -1485,6 +1513,8 @@ impl Sidebar {
             view: SidebarView::default(),
             restoring_tasks: HashMap::new(),
             opening_worktrees: HashMap::new(),
+            #[cfg(test)]
+            worktree_errors: Vec::new(),
             recent_projects_popover_handle: PopoverMenuHandle::default(),
             project_header_menu_handles: HashMap::new(),
             project_header_new_thread_menu_handles: HashMap::new(),
@@ -1610,8 +1640,10 @@ impl Sidebar {
             multi_workspace
                 .read(cx)
                 .workspace_for_paths(&key.folder_paths, key.host.as_ref(), cx);
-        if let Some(workspace) = open_workspace {
-            self.create_new_entry(&workspace, window, cx);
+        if let Some(workspace) = &open_workspace
+            && workspace.read(cx).panel::<AgentPanel>(cx).is_some()
+        {
+            self.create_new_entry(workspace, window, cx);
             return;
         }
 
@@ -1620,7 +1652,14 @@ impl Sidebar {
             let key = key.clone();
             let project_key = project_key.clone();
             async move |this, cx| {
-                let result = open_worktree_workspace(&this, &key, project_key, fs, cx).await;
+                let workspace = match open_workspace {
+                    Some(workspace) => Ok(Some(workspace)),
+                    None => open_worktree_workspace(&this, &key, project_key, fs, cx).await,
+                };
+                let result = match workspace {
+                    Ok(Some(workspace)) => wait_for_agent_panel(workspace, cx).await.map(Some),
+                    other => other,
+                };
                 this.update_in(cx, |this, window, cx| {
                     this.opening_worktrees.remove(&key);
                     let message = match result {
@@ -1633,6 +1672,8 @@ impl Sidebar {
                             format!("Non riesco ad aprire il worktree «{name}»: {error:#}")
                         }
                     };
+                    #[cfg(test)]
+                    this.worktree_errors.push(message.clone());
                     if let Some(workspace) = this.active_workspace(cx) {
                         Self::show_thread_title_toast(workspace, message, cx);
                     }
