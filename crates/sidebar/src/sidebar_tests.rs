@@ -20474,10 +20474,14 @@ async fn test_search_ignores_main_folder_label(cx: &mut TestAppContext) {
 }
 
 /// `/project` has the worktree `alfa` and is listed without being open, while `/other` is open.
-async fn init_closed_project_test(
+async fn init_closed_project_test<'a>(
     leftover_folders: &[&str],
-    cx: &mut TestAppContext,
-) -> (Arc<FakeFs>, Entity<Sidebar>, &mut gpui::VisualTestContext) {
+    cx: &'a mut TestAppContext,
+) -> (
+    Arc<FakeFs>,
+    Entity<Sidebar>,
+    &'a mut gpui::VisualTestContext,
+) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree("/other", serde_json::json!({ "src": {} }))
