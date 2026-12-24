@@ -432,6 +432,9 @@ enum ListEntry {
     Terminal(TerminalEntry),
 }
 
+const DETACHED_BRANCH_LABEL: &str = "nessun branch";
+const BRANCH_SEPARATOR: &str = ", ";
+
 #[derive(Clone)]
 struct WorktreeHeader {
     key: WorktreeKey,
@@ -458,11 +461,68 @@ impl WorktreeHeader {
             .iter()
             .filter_map(|branch| match branch {
                 WorktreeBranch::Named(name) => Some(name.as_ref()),
-                WorktreeBranch::Detached => Some("nessun branch"),
+                WorktreeBranch::Detached => Some(DETACHED_BRANCH_LABEL),
                 WorktreeBranch::Unknown => None,
             })
-            .join(", ");
+            .join(BRANCH_SEPARATOR);
         (!names.is_empty()).then(|| names.into())
+    }
+
+    /// Highlights what matches the query in the label and in the branches, and tells whether the
+    /// label, a folder name or a branch matches.
+    fn highlight_matches(&mut self, query: &str) -> bool {
+        let label_positions = fuzzy_match_positions(query, &self.label);
+        let folder_matched = self
+            .key
+            .folder_paths
+            .ordered_paths()
+            .filter_map(|path| path.file_name())
+            .any(|name| fuzzy_match_positions(query, &name.to_string_lossy()).is_some());
+
+        let mut branch_matched = false;
+        let mut offset = 0;
+        for branch in &self.branches {
+            let text_length = match branch {
+                WorktreeBranch::Named(name) => {
+                    if let Some(positions) = fuzzy_match_positions(query, name) {
+                        self.branch_highlights
+                            .extend(positions.into_iter().map(|position| offset + position));
+                        branch_matched = true;
+                    }
+                    name.len()
+                }
+                // A placeholder rather than a branch name, so it doesn't match.
+                WorktreeBranch::Detached => DETACHED_BRANCH_LABEL.len(),
+                WorktreeBranch::Unknown => continue,
+            };
+            offset += text_length + BRANCH_SEPARATOR.len();
+        }
+
+        let label_matched = label_positions.is_some();
+        self.label_highlights = label_positions.unwrap_or_default();
+        label_matched || folder_matched || branch_matched
+    }
+}
+
+/// The rows a search query leaves out, while worktrees still need to see all of them.
+struct SearchMatches<'a> {
+    query: &'a str,
+    project_matched: bool,
+    unmatched_threads: HashSet<ThreadId>,
+    unmatched_terminals: HashSet<TerminalId>,
+}
+
+impl SearchMatches<'_> {
+    fn matches_row(&self, entry: &ListEntry) -> bool {
+        match entry {
+            ListEntry::Thread(thread) => {
+                !self.unmatched_threads.contains(&thread.metadata.thread_id)
+            }
+            ListEntry::Terminal(terminal) => !self
+                .unmatched_terminals
+                .contains(&terminal.metadata.terminal_id),
+            ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => false,
+        }
     }
 }
 
@@ -475,7 +535,6 @@ struct WorktreeGrouping<'a> {
     /// Listed even without rows.
     known_worktrees: Vec<PathList>,
     collapsed_worktrees: &'a HashSet<WorktreeKey>,
-    show_collapsed_rows: bool,
     /// Covers every row, including those a search hides.
     status_by_worktree: &'a HashMap<PathList, StatusCounts>,
 }
@@ -747,6 +806,9 @@ struct SidebarContents {
     notified_terminals: HashSet<TerminalId>,
     project_header_indices: Vec<usize>,
     has_open_projects: bool,
+    /// Worktrees listed under a header that have rows, including rows hidden from `entries`.
+    /// Projects that don't load their threads contribute none.
+    worktrees_with_rows: HashSet<WorktreeKey>,
 }
 
 /// Identity-and-layout key for a [`ListEntry`] used to preserve measured list items
@@ -2188,6 +2250,7 @@ impl Sidebar {
         let mut project_header_indices: Vec<usize> = Vec::new();
         let mut seen_thread_ids: HashSet<agent_ui::ThreadId> = HashSet::new();
         let mut seen_terminal_ids: HashSet<TerminalId> = HashSet::new();
+        let mut worktrees_with_rows: HashSet<WorktreeKey> = HashSet::new();
 
         let has_open_projects = workspaces
             .iter()
@@ -2715,53 +2778,60 @@ impl Sidebar {
                             )
                         })
                         .collect(),
-                    known_worktrees: if query.is_empty() {
-                        known_worktrees
-                    } else {
-                        Vec::new()
-                    },
+                    known_worktrees,
                     collapsed_worktrees: &self.collapsed_worktrees,
-                    show_collapsed_rows: !query.is_empty(),
                     status_by_worktree: &status_by_worktree,
                 })
             } else {
                 None
             };
 
+            if worktree_grouping.is_some() {
+                worktrees_with_rows.extend(status_by_worktree.keys().map(|folder_paths| {
+                    WorktreeKey {
+                        host: group_key.host().cloned(),
+                        folder_paths: folder_paths.clone(),
+                    }
+                }));
+            }
+
             if !query.is_empty() {
                 let workspace_highlight_positions =
                     fuzzy_match_positions(&query, &label).unwrap_or_default();
                 let workspace_matched = !workspace_highlight_positions.is_empty();
 
-                let mut matched_threads: Vec<Arc<ThreadEntry>> = Vec::new();
-                for mut thread in threads {
+                let mut search = SearchMatches {
+                    query: &query,
+                    project_matched: workspace_matched,
+                    unmatched_threads: HashSet::new(),
+                    unmatched_terminals: HashSet::new(),
+                };
+
+                for thread in &mut threads {
+                    let thread = Arc::make_mut(thread);
                     let mut worktree_matched = false;
-                    {
-                        let thread = Arc::make_mut(&mut thread);
-                        let title = thread.metadata.display_title();
-                        if let Some(positions) = fuzzy_match_positions(&query, title.as_ref()) {
-                            thread.highlight_positions = positions;
-                        }
-                        for worktree in &mut thread.worktrees {
-                            let Some(name) = worktree.worktree_name.as_ref() else {
-                                continue;
-                            };
-                            if let Some(positions) = fuzzy_match_positions(&query, name) {
-                                worktree.highlight_positions = positions;
-                                worktree_matched = true;
-                            }
+                    let title = thread.metadata.display_title();
+                    if let Some(positions) = fuzzy_match_positions(&query, title.as_ref()) {
+                        thread.highlight_positions = positions;
+                    }
+                    for worktree in &mut thread.worktrees {
+                        let Some(name) = worktree.worktree_name.as_ref() else {
+                            continue;
+                        };
+                        if let Some(positions) = fuzzy_match_positions(&query, name) {
+                            worktree.highlight_positions = positions;
+                            worktree_matched = true;
                         }
                     }
-                    if workspace_matched
-                        || !thread.highlight_positions.is_empty()
-                        || worktree_matched
+                    if !workspace_matched
+                        && thread.highlight_positions.is_empty()
+                        && !worktree_matched
                     {
-                        matched_threads.push(thread);
+                        search.unmatched_threads.insert(thread.metadata.thread_id);
                     }
                 }
 
-                let mut matched_terminals: Vec<TerminalEntry> = Vec::new();
-                for mut terminal in terminals {
+                for terminal in &mut terminals {
                     let mut terminal_matched = false;
                     let terminal_title = terminal.metadata.display_title();
                     if let Some(positions) = fuzzy_match_positions(&query, terminal_title.as_ref())
@@ -2779,17 +2849,28 @@ impl Sidebar {
                             worktree_matched = true;
                         }
                     }
-                    if workspace_matched || terminal_matched || worktree_matched {
-                        matched_terminals.push(terminal);
+                    if !workspace_matched && !terminal_matched && !worktree_matched {
+                        search
+                            .unmatched_terminals
+                            .insert(terminal.metadata.terminal_id);
                     }
                 }
 
-                if matched_threads.is_empty() && matched_terminals.is_empty() && !workspace_matched
-                {
-                    continue;
+                // Worktree headers can match on their own, so grouped rows are filtered later.
+                if worktree_grouping.is_none() {
+                    threads.retain(|thread| {
+                        !search
+                            .unmatched_threads
+                            .contains(&thread.metadata.thread_id)
+                    });
+                    terminals.retain(|terminal| {
+                        !search
+                            .unmatched_terminals
+                            .contains(&terminal.metadata.terminal_id)
+                    });
                 }
 
-                project_header_indices.push(entries.len());
+                let project_header_ix = entries.len();
                 entries.push(ListEntry::ProjectHeader {
                     key: group_key.clone(),
                     label,
@@ -2801,11 +2882,18 @@ impl Sidebar {
 
                 Self::push_entries_by_display_time(
                     &mut entries,
-                    matched_terminals,
-                    matched_threads,
+                    terminals,
+                    threads,
                     worktree_grouping,
+                    Some(&search),
                     &mut current_session_ids,
                 );
+
+                if !workspace_matched && entries.len() == project_header_ix + 1 {
+                    entries.pop();
+                    continue;
+                }
+                project_header_indices.push(project_header_ix);
             } else {
                 // When collapsed, threads aren't loaded into `threads`, so we
                 // query the store for thread IDs to count notifications and
@@ -2845,6 +2933,7 @@ impl Sidebar {
                     terminals,
                     threads,
                     worktree_grouping,
+                    None,
                     &mut current_session_ids,
                 );
             }
@@ -2876,6 +2965,7 @@ impl Sidebar {
             notified_terminals,
             project_header_indices,
             has_open_projects,
+            worktrees_with_rows,
         };
     }
 
@@ -5397,6 +5487,19 @@ impl Sidebar {
                     cx.notify();
                 }
             }
+            Some(ListEntry::WorktreeHeader(header)) => {
+                if header.is_empty() {
+                    return;
+                }
+                let key = header.key.clone();
+                if !self.has_filter_query(cx) && self.is_worktree_collapsed(&key) {
+                    self.toggle_worktree_collapse(&key, cx);
+                } else if ix + 1 < self.contents.entries.len() {
+                    self.selection = Some(ix + 1);
+                    self.list_state.scroll_to_reveal_item(ix + 1);
+                    cx.notify();
+                }
+            }
             _ => {}
         }
     }
@@ -5417,19 +5520,57 @@ impl Sidebar {
                     self.update_entries(cx);
                 }
             }
-            Some(ListEntry::WorktreeHeader(_) | ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
-                for i in (0..ix).rev() {
-                    if let Some(ListEntry::ProjectHeader { key, .. }) = self.contents.entries.get(i)
-                    {
-                        let key = key.clone();
-                        self.selection = Some(i);
-                        self.set_group_expanded(&key, false, cx);
-                        self.update_entries(cx);
-                        break;
-                    }
+            Some(ListEntry::WorktreeHeader(header)) => {
+                if header.is_empty() {
+                    self.collapse_project_above(ix, cx);
+                    return;
+                }
+                let key = header.key.clone();
+                // A search shows rows regardless, so there is no worktree to close.
+                if self.has_filter_query(cx) {
+                    return;
+                }
+                if self.is_worktree_collapsed(&key) {
+                    self.collapse_project_above(ix, cx);
+                } else {
+                    self.toggle_worktree_collapse(&key, cx);
+                    self.select_worktree_header(&key, cx);
+                }
+            }
+            Some(ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
+                let Some((key, _)) = self.selected_worktree() else {
+                    self.collapse_project_above(ix, cx);
+                    return;
+                };
+                if !self.has_filter_query(cx) {
+                    self.toggle_worktree_collapse(&key, cx);
+                    self.select_worktree_header(&key, cx);
                 }
             }
             None => {}
+        }
+    }
+
+    fn collapse_project_above(&mut self, ix: usize, cx: &mut Context<Self>) {
+        for i in (0..ix).rev() {
+            if let Some(ListEntry::ProjectHeader { key, .. }) = self.contents.entries.get(i) {
+                let key = key.clone();
+                self.selection = Some(i);
+                self.set_group_expanded(&key, false, cx);
+                self.update_entries(cx);
+                break;
+            }
+        }
+    }
+
+    fn select_worktree_header(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) {
+        let position = self.contents.entries.iter().position(
+            |entry| matches!(entry, ListEntry::WorktreeHeader(header) if header.key == *key),
+        );
+        if let Some(ix) = position {
+            self.selection = Some(ix);
+            self.list_state.scroll_to_reveal_item(ix);
+            cx.notify();
         }
     }
 
@@ -5440,6 +5581,16 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let Some(ix) = self.selection else { return };
+
+        if let Some((key, _)) = self.selected_worktree() {
+            if !self.has_filter_query(cx) {
+                self.toggle_worktree_collapse(&key, cx);
+                if self.is_worktree_collapsed(&key) {
+                    self.select_worktree_header(&key, cx);
+                }
+            }
+            return;
+        }
 
         // Find the group header for the current selection.
         let header_ix = match self.contents.entries.get(ix) {
@@ -5476,11 +5627,21 @@ impl Sidebar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(mw) = self.multi_workspace.upgrade() {
-            mw.update(cx, |mw, _cx| {
-                mw.set_all_groups_expanded(false);
-            });
-        }
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        // Closed projects don't load their threads, so open them all to learn which worktrees
+        // have rows.
+        multi_workspace.update(cx, |multi_workspace, _cx| {
+            multi_workspace.set_all_groups_expanded(true);
+        });
+        self.update_entries(cx);
+        self.collapsed_worktrees
+            .extend(self.contents.worktrees_with_rows.iter().cloned());
+        multi_workspace.update(cx, |multi_workspace, _cx| {
+            multi_workspace.set_all_groups_expanded(false);
+        });
+        self.serialize(cx);
         self.update_entries(cx);
     }
 
@@ -5495,6 +5656,8 @@ impl Sidebar {
                 mw.set_all_groups_expanded(true);
             });
         }
+        self.collapsed_worktrees.clear();
+        self.serialize(cx);
         self.update_entries(cx);
     }
 
@@ -5516,25 +5679,33 @@ impl Sidebar {
     }
 
     /// Find the entry to select after the entry at `current_position` is
-    /// removed: the nearest activatable entry in the same project section,
-    /// below first, then above. Only when that section has no other
-    /// activatable entry, the nearest one in the whole list.
+    /// removed: the nearest activatable entry in the same worktree section,
+    /// below first, then above. Failing that, the same is tried in the project
+    /// section, and finally in the whole list.
     fn neighboring_activatable_entry(&self, current_position: usize) -> Option<ActivatableEntry> {
         let entries = &self.contents.entries;
-        let is_header = |entry: &ListEntry| matches!(entry, ListEntry::ProjectHeader { .. });
+        let section = |is_header: fn(&ListEntry) -> bool| -> Option<(usize, usize)> {
+            let start = entries
+                .get(..current_position)?
+                .iter()
+                .rposition(is_header)
+                .map_or(0, |header| header + 1);
+            let end = entries
+                .get(current_position + 1..)?
+                .iter()
+                .position(is_header)
+                .map_or(entries.len(), |offset| current_position + 1 + offset);
+            Some((start, end))
+        };
+        let worktree_section = section(|entry| {
+            matches!(
+                entry,
+                ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_)
+            )
+        })?;
+        let project_section = section(|entry| matches!(entry, ListEntry::ProjectHeader { .. }))?;
 
-        let section_start = entries
-            .get(..current_position)?
-            .iter()
-            .rposition(is_header)
-            .map_or(0, |header| header + 1);
-        let section_end = entries
-            .get(current_position + 1..)?
-            .iter()
-            .position(is_header)
-            .map_or(entries.len(), |offset| current_position + 1 + offset);
-
-        for (start, end) in [(section_start, section_end), (0, entries.len())] {
+        for (start, end) in [worktree_section, project_section, (0, entries.len())] {
             let Some(before) = entries.get(start..current_position) else {
                 continue;
             };
@@ -6877,6 +7048,7 @@ impl Sidebar {
         terminals: Vec<TerminalEntry>,
         threads: Vec<Arc<ThreadEntry>>,
         worktree_grouping: Option<WorktreeGrouping>,
+        search: Option<&SearchMatches>,
         current_session_ids: &mut HashSet<acp::SessionId>,
     ) {
         fn display_time(entry: &ListEntry) -> DateTime<Utc> {
@@ -6927,10 +7099,22 @@ impl Sidebar {
             folder_paths,
             display_time,
         );
-        for group in groups {
-            let header = grouping.header(&group);
-            let show_rows =
-                grouping.show_collapsed_rows || !grouping.collapsed_worktrees.contains(&header.key);
+        for mut group in groups {
+            let mut header = grouping.header(&group);
+            let show_rows = match search {
+                Some(search) => {
+                    let header_matched = header.highlight_matches(search.query);
+                    if !header_matched && !search.project_matched {
+                        group.rows.retain(|row| search.matches_row(row));
+                        if group.rows.is_empty() {
+                            continue;
+                        }
+                        header.entry_count = group.rows.len();
+                    }
+                    true
+                }
+                None => !grouping.collapsed_worktrees.contains(&header.key),
+            };
             entries.push(ListEntry::WorktreeHeader(header));
             if show_rows {
                 entries.extend(group.rows);

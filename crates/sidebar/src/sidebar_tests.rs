@@ -19956,3 +19956,198 @@ async fn test_legacy_sidebar_state_still_loads(cx: &mut TestAppContext) {
         Some("  v alfa | alfa | 1")
     );
 }
+
+#[gpui::test]
+async fn test_keyboard_left_collapses_worktree_then_project(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        WORKTREE_TEST_ROWS.to_vec()
+    );
+    sidebar.update(cx, |sidebar, _| sidebar.selection = Some(6));
+    focus_sidebar(&sidebar, cx);
+
+    cx.dispatch_action(SelectParent);
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec![
+            "v [project]",
+            "  v Cartella principale | main | 1",
+            "    Main",
+            "  v beta | nessun branch | 1",
+            "    Beta",
+            "  > alfa | alfa | 1",
+        ]
+    );
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| sidebar.selection),
+        Some(5)
+    );
+
+    cx.dispatch_action(SelectParent);
+    cx.run_until_parked();
+
+    assert_eq!(worktree_rows_as_strings(&sidebar, cx), vec!["> [project]"]);
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| sidebar.selection),
+        Some(0)
+    );
+}
+
+#[gpui::test]
+async fn test_keyboard_right_expands_worktree(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    toggle_test_worktree(&sidebar, "alfa", cx);
+    let (alfa_ix, _) = test_worktree_header(&sidebar, "alfa", cx);
+    sidebar.update(cx, |sidebar, _| sidebar.selection = Some(alfa_ix));
+    focus_sidebar(&sidebar, cx);
+
+    cx.dispatch_action(SelectChild);
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        WORKTREE_TEST_ROWS.to_vec()
+    );
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| sidebar.selection),
+        Some(alfa_ix)
+    );
+
+    cx.dispatch_action(SelectChild);
+    cx.run_until_parked();
+
+    let selection = sidebar.read_with(cx, |sidebar, _| sidebar.selection);
+    assert_eq!(selection, Some(alfa_ix + 1));
+    assert_eq!(
+        selection.and_then(|ix| worktree_rows_as_strings(&sidebar, cx).get(ix).cloned()),
+        Some("    Alfa".to_string())
+    );
+}
+
+#[gpui::test]
+async fn test_fold_all_and_unfold_all_include_worktrees(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    let project_key = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .expect("project should have a header")
+    });
+    // Already closed, so its worktrees have no rows in the list.
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_collapse(&project_key, window, cx);
+    });
+    // With no selection, focusing the sidebar would move the focus to the search editor.
+    sidebar.update(cx, |sidebar, _| sidebar.selection = Some(0));
+    focus_sidebar(&sidebar, cx);
+
+    cx.dispatch_action(editor::actions::FoldAll);
+    cx.run_until_parked();
+
+    assert_eq!(worktree_rows_as_strings(&sidebar, cx), vec!["> [project]"]);
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_collapse(&project_key, window, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec![
+            "v [project]",
+            "  > Cartella principale | main | 1",
+            "  > beta | nessun branch | 1",
+            "  > alfa | alfa | 1",
+        ]
+    );
+
+    cx.dispatch_action(editor::actions::UnfoldAll);
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        WORKTREE_TEST_ROWS.to_vec()
+    );
+}
+
+#[gpui::test]
+async fn test_search_matches_branch_of_empty_worktree(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", serde_json::json!({ ".git": {}, "src": {} }))
+        .await;
+    fs.set_branch_name(Path::new("/project/.git"), Some("main"));
+    fs.add_linked_worktree_for_repo(
+        Path::new("/project/.git"),
+        false,
+        git::repository::Worktree {
+            path: PathBuf::from("/wt/alfa"),
+            ref_name: Some("refs/heads/funzione-x".into()),
+            sha: "aaa".into(),
+            is_main: false,
+            is_bare: false,
+        },
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    type_in_search(&sidebar, "funzione", cx);
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec!["v [project]", "  - alfa | funzione-x | 0"]
+    );
+    let (_, header) = test_worktree_header(&sidebar, "alfa", cx);
+    assert_eq!(header.branch_highlights, (0..8).collect::<Vec<_>>());
+}
+
+#[gpui::test]
+async fn test_search_shows_results_in_collapsed_worktree(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    toggle_test_worktree(&sidebar, "alfa", cx);
+
+    type_in_search(&sidebar, "Alfa", cx);
+
+    // The header keeps its collapsed state, only the results are shown anyway.
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec!["v [project]", "  > alfa | alfa | 1", "    Alfa"]
+    );
+
+    type_in_search(&sidebar, "", cx);
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec![
+            "v [project]",
+            "  v Cartella principale | main | 1",
+            "    Main",
+            "  v beta | nessun branch | 1",
+            "    Beta",
+            "  > alfa | alfa | 1",
+        ]
+    );
+}
