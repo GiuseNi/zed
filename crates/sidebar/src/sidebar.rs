@@ -397,9 +397,7 @@ enum ListEntry {
         key: ProjectGroupKey,
         label: SharedString,
         highlight_positions: Vec<usize>,
-        has_running_threads: bool,
-        waiting_thread_count: usize,
-        has_notifications: bool,
+        status: StatusCounts,
         is_active: bool,
         has_threads: bool,
     },
@@ -452,6 +450,8 @@ struct WorktreeGrouping<'a> {
     known_worktrees: Vec<PathList>,
     collapsed_worktrees: &'a HashSet<WorktreeKey>,
     show_collapsed_rows: bool,
+    /// Covers every row, including those a search hides.
+    status_by_worktree: &'a HashMap<PathList, StatusCounts>,
 }
 
 impl WorktreeGrouping<'_> {
@@ -508,7 +508,11 @@ impl WorktreeGrouping<'_> {
             branch_highlights: Vec::new(),
             tooltip: root_paths_tooltip(group.folder_paths.ordered_paths()),
             entry_count: group.rows.len(),
-            status: StatusCounts::default(),
+            status: self
+                .status_by_worktree
+                .get(&group.folder_paths)
+                .copied()
+                .unwrap_or_default(),
         };
         if let Some(branch_label) = header.branch_label() {
             header.tooltip = format!("{branch_label}\n{}", header.tooltip).into();
@@ -531,6 +535,89 @@ impl WorktreeGrouping<'_> {
         }
         worktree_info_from_thread_paths(&worktree_paths, self.branch_names)
     }
+}
+
+fn render_status_indicators(id_prefix: &str, ix: usize, status: StatusCounts) -> impl IntoElement {
+    let indicator =
+        |state: &str, icon: AnyElement, count: Option<(usize, Color)>, tooltip: String| {
+            h_flex()
+                .id(SharedString::from(format!(
+                    "{id_prefix}{state}-indicator-{ix}"
+                )))
+                .flex_none()
+                .gap_0p5()
+                .child(icon)
+                .when_some(count, |this, (count, color)| {
+                    this.child(
+                        Label::new(count.to_string())
+                            .size(LabelSize::XSmall)
+                            .color(color),
+                    )
+                })
+                .tooltip(Tooltip::text(tooltip))
+        };
+    let describe = |count: usize, singular: &str, plural: &str| {
+        if count == 1 {
+            format!("1 {singular}")
+        } else {
+            format!("{count} {plural}")
+        }
+    };
+    let icon = |name: IconName, color: Color| Icon::new(name).size(IconSize::XSmall).color(color);
+
+    h_flex()
+        .flex_none()
+        .gap_1()
+        .when(status.waiting > 0, |this| {
+            this.child(indicator(
+                "waiting",
+                icon(IconName::Warning, Color::Warning).into_any_element(),
+                Some((status.waiting, Color::Warning)),
+                describe(
+                    status.waiting,
+                    "thread aspetta una tua risposta",
+                    "thread aspettano una tua risposta",
+                ),
+            ))
+        })
+        .when(status.errors > 0, |this| {
+            this.child(indicator(
+                "errors",
+                icon(IconName::XCircle, Color::Error).into_any_element(),
+                Some((status.errors, Color::Error)),
+                describe(
+                    status.errors,
+                    "thread con un errore",
+                    "thread con un errore",
+                ),
+            ))
+        })
+        .when(status.finished > 0, |this| {
+            this.child(indicator(
+                "finished",
+                icon(IconName::Circle, Color::Accent).into_any_element(),
+                Some((status.finished, Color::Accent)),
+                describe(
+                    status.finished,
+                    "thread finito da vedere",
+                    "thread finiti da vedere",
+                ),
+            ))
+        })
+        .when(status.running > 0, |this| {
+            this.child(indicator(
+                "running",
+                icon(IconName::LoadCircle, Color::Muted)
+                    .with_rotate_animation(2)
+                    .into_any_element(),
+                None,
+                describe(
+                    status.running,
+                    "thread in esecuzione",
+                    "thread in esecuzione",
+                ),
+            ))
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2055,8 +2142,7 @@ impl Sidebar {
                 .flat_map(|ws| all_thread_infos_for_workspace(ws, cx));
 
             let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
-            let mut has_running_threads = false;
-            let mut waiting_thread_count: usize = 0;
+            let mut project_status = StatusCounts::default();
             let group_host = group_key.host();
 
             if should_load_threads {
@@ -2203,19 +2289,9 @@ impl Sidebar {
                     Some(thread.metadata.thread_id) == active_panel_thread_id
                 });
 
-                // Build a lookup from live_infos and compute running/waiting
-                // counts in a single pass.
-                let mut live_info_by_session: HashMap<acp::SessionId, ActiveThreadInfo> =
-                    HashMap::new();
-                for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
-                        waiting_thread_count += 1;
-                    }
-                    live_info_by_session.insert(info.session_id.clone(), info);
-                }
+                let live_info_by_session: HashMap<acp::SessionId, ActiveThreadInfo> = live_infos
+                    .map(|info| (info.session_id.clone(), info))
+                    .collect();
 
                 // Merge live info into threads and update notification state
                 // in a single pass.
@@ -2258,12 +2334,10 @@ impl Sidebar {
                     b_time.cmp(&a_time)
                 });
             } else {
+                let mut counted_session_ids: HashSet<acp::SessionId> = HashSet::new();
                 for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
-                        waiting_thread_count += 1;
+                    if counted_session_ids.insert(info.session_id.clone()) {
+                        project_status.record(info.status, false);
                     }
                     // Resolve the thread_id for this session so we can
                     // track its status and detect transitions even while
@@ -2314,6 +2388,32 @@ impl Sidebar {
             };
             let has_threads = has_visible_rows || has_stored_thread_rows;
 
+            // Counted before search filtering, and after live info and notifications were applied.
+            let mut status_by_worktree: HashMap<PathList, StatusCounts> = HashMap::new();
+            let row_statuses = threads
+                .iter()
+                .map(|thread| {
+                    (
+                        thread.metadata.folder_paths(),
+                        thread.status,
+                        notified_threads.contains(&thread.metadata.thread_id),
+                    )
+                })
+                .chain(terminals.iter().map(|terminal| {
+                    (
+                        terminal.metadata.folder_paths(),
+                        AgentThreadStatus::Completed,
+                        notified_terminals.contains(&terminal.metadata.terminal_id),
+                    )
+                }));
+            for (folder_paths, status, is_notified) in row_statuses {
+                project_status.record(status, is_notified);
+                status_by_worktree
+                    .entry(folder_paths.clone())
+                    .or_default()
+                    .record(status, is_notified);
+            }
+
             // A collapsed project lists no rows, so it needs no grouping.
             let worktree_grouping = if should_load_threads {
                 let known_worktrees =
@@ -2350,6 +2450,7 @@ impl Sidebar {
                     },
                     collapsed_worktrees: &self.collapsed_worktrees,
                     show_collapsed_rows: !query.is_empty(),
+                    status_by_worktree: &status_by_worktree,
                 })
             } else {
                 None
@@ -2416,22 +2517,12 @@ impl Sidebar {
                     continue;
                 }
 
-                // Check for notifications: threads that completed while not active.
-                let has_thread_notifications = matched_threads
-                    .iter()
-                    .any(|t| notified_threads.contains(&t.metadata.thread_id));
-                let has_terminal_notifications = matched_terminals
-                    .iter()
-                    .any(|t| notified_terminals.contains(&t.metadata.terminal_id));
-
                 project_header_indices.push(entries.len());
                 entries.push(ListEntry::ProjectHeader {
                     key: group_key.clone(),
                     label,
                     highlight_positions: workspace_highlight_positions,
-                    has_running_threads,
-                    waiting_thread_count,
-                    has_notifications: has_thread_notifications || has_terminal_notifications,
+                    status: project_status,
                     is_active,
                     has_threads,
                 });
@@ -2445,15 +2536,10 @@ impl Sidebar {
                     &mut current_thread_ids,
                 );
             } else {
-                let has_terminal_notifications = terminals
-                    .iter()
-                    .any(|t| notified_terminals.contains(&t.metadata.terminal_id));
-
                 // When collapsed, threads aren't loaded into `threads`, so we
-                // query the store for thread IDs to check notifications and
+                // query the store for thread IDs to count notifications and
                 // to prevent the retain below from purging them.
-                let has_thread_notifications = if threads.is_empty() && !notified_threads.is_empty()
-                {
+                if threads.is_empty() && !notified_threads.is_empty() {
                     let thread_store = ThreadMetadataStore::global(cx);
                     let store = thread_store.read(cx);
                     let group_thread_ids = store
@@ -2462,23 +2548,20 @@ impl Sidebar {
                         .map(|m| m.thread_id)
                         .collect::<HashSet<_>>();
                     current_thread_ids.extend(group_thread_ids.iter());
-                    group_thread_ids
-                        .iter()
-                        .any(|id| notified_threads.contains(id))
-                } else {
-                    threads
-                        .iter()
-                        .any(|t| notified_threads.contains(&t.metadata.thread_id))
-                };
+                    if !should_load_threads {
+                        project_status.finished += group_thread_ids
+                            .iter()
+                            .filter(|id| notified_threads.contains(*id))
+                            .count();
+                    }
+                }
 
                 project_header_indices.push(entries.len());
                 entries.push(ListEntry::ProjectHeader {
                     key: group_key.clone(),
                     label,
                     highlight_positions: Vec::new(),
-                    has_running_threads,
-                    waiting_thread_count,
-                    has_notifications: has_thread_notifications || has_terminal_notifications,
+                    status: project_status,
                     is_active,
                     has_threads,
                 });
@@ -2763,9 +2846,7 @@ impl Sidebar {
                 key,
                 label,
                 highlight_positions,
-                has_running_threads,
-                waiting_thread_count,
-                has_notifications,
+                status,
                 is_active: is_active_group,
                 has_threads,
             } => {
@@ -2780,9 +2861,7 @@ impl Sidebar {
                     key,
                     label,
                     highlight_positions,
-                    *has_running_threads,
-                    *waiting_thread_count,
-                    *has_notifications,
+                    *status,
                     *is_active_group,
                     is_selected,
                     *has_threads,
@@ -2877,6 +2956,9 @@ impl Sidebar {
                     ),
                 )
             })
+            .when(header.status != StatusCounts::default(), |this| {
+                this.child(render_status_indicators("worktree-", ix, header.status))
+            })
             .child(h_flex().flex_1().min_w_0().justify_end().when_some(
                 header.branch_label(),
                 |this, branch_label| {
@@ -2926,9 +3008,7 @@ impl Sidebar {
         key: &ProjectGroupKey,
         label: &SharedString,
         highlight_positions: &[usize],
-        has_running_threads: bool,
-        waiting_thread_count: usize,
-        has_notifications: bool,
+        status: StatusCounts,
         is_active: bool,
         is_focused: bool,
         has_threads: bool,
@@ -2959,21 +3039,23 @@ impl Sidebar {
             color.panel_background
         };
 
+        let shows_status = (is_collapsed || is_sticky) && status != StatusCounts::default();
+
         // The fade gradient renders as a visible patch on transparent windows,
-        // so truncate the label instead.
-        let opaque_window = cx.theme().window_background_appearance()
-            == WindowBackgroundAppearance::Opaque
+        // and would cover the status indicators, so truncate the label instead.
+        let fades_label = !shows_status
+            && cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque
             && sidebar_base_bg.a >= 1.0;
 
         let label = if highlight_positions.is_empty() {
             Label::new(label.clone())
                 .when(!is_active, |this| this.color(Color::Muted))
-                .when(!opaque_window, |this| this.truncate())
+                .when(!fades_label, |this| this.truncate())
                 .into_any_element()
         } else {
             HighlightedLabel::new(label.clone(), highlight_positions.to_vec())
                 .when(!is_active, |this| this.color(Color::Muted))
-                .when(!opaque_window, |this| this.truncate())
+                .when(!fades_label, |this| this.truncate())
                 .into_any_element()
         };
 
@@ -3026,44 +3108,8 @@ impl Sidebar {
                     .when_some(self.render_remote_project_icon(ix, host), |this, icon| {
                         this.child(icon)
                     })
-                    .when(is_collapsed, |this| {
-                        this.when(has_running_threads, |this| {
-                            this.child(
-                                Icon::new(IconName::LoadCircle)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted)
-                                    .with_rotate_animation(2),
-                            )
-                        })
-                        .when(waiting_thread_count > 0, |this| {
-                            let tooltip_text = if waiting_thread_count == 1 {
-                                "1 thread is waiting for confirmation".to_string()
-                            } else {
-                                format!(
-                                    "{waiting_thread_count} threads are waiting for confirmation",
-                                )
-                            };
-                            this.child(
-                                div()
-                                    .id(format!("{id_prefix}waiting-indicator-{ix}"))
-                                    .child(
-                                        Icon::new(IconName::Warning)
-                                            .size(IconSize::XSmall)
-                                            .color(Color::Warning),
-                                    )
-                                    .tooltip(Tooltip::text(tooltip_text)),
-                            )
-                        })
-                        .when(
-                            has_notifications && !has_running_threads && waiting_thread_count == 0,
-                            |this| {
-                                this.child(
-                                    Icon::new(IconName::Circle)
-                                        .size(IconSize::Small)
-                                        .color(Color::Accent),
-                                )
-                            },
-                        )
+                    .when(shows_status, |this| {
+                        this.child(render_status_indicators(id_prefix, ix, status))
                     })
                     .when(!has_filter, |this| {
                         this.child(
@@ -3077,10 +3123,10 @@ impl Sidebar {
                         )
                     }),
             )
-            .children(opaque_window.then(|| gradient_overlay()))
+            .children(fades_label.then(|| gradient_overlay()))
             .child(
                 h_flex()
-                    .children(opaque_window.then(|| gradient_overlay()))
+                    .children(fades_label.then(|| gradient_overlay()))
                     .child(
                         h_flex()
                             .gap_px()
@@ -3910,9 +3956,7 @@ impl Sidebar {
             key,
             label,
             highlight_positions,
-            has_running_threads,
-            waiting_thread_count,
-            has_notifications,
+            status,
             is_active,
             has_threads,
         } = self.contents.entries.get(header_idx)?
@@ -3929,9 +3973,7 @@ impl Sidebar {
             key,
             &label,
             &highlight_positions,
-            *has_running_threads,
-            *waiting_thread_count,
-            *has_notifications,
+            *status,
             *is_active,
             is_selected,
             *has_threads,

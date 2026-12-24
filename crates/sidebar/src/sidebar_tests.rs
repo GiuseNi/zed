@@ -2435,9 +2435,7 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
         key: ProjectGroupKey::new(None, PathList::new(&[std::path::PathBuf::from(path)])),
         label: path.into(),
         highlight_positions: Vec::new(),
-        has_running_threads: false,
-        waiting_thread_count: 0,
-        has_notifications: false,
+        status: StatusCounts::default(),
         is_active: false,
         has_threads: true,
     };
@@ -2528,9 +2526,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 key: ProjectGroupKey::new(None, expanded_path.clone()),
                 label: "expanded-project".into(),
                 highlight_positions: Vec::new(),
-                has_running_threads: false,
-                waiting_thread_count: 0,
-                has_notifications: false,
+                status: StatusCounts::default(),
                 is_active: true,
                 has_threads: true,
             },
@@ -2675,9 +2671,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 key: ProjectGroupKey::new(None, collapsed_path.clone()),
                 label: "collapsed-project".into(),
                 highlight_positions: Vec::new(),
-                has_running_threads: false,
-                waiting_thread_count: 0,
-                has_notifications: false,
+                status: StatusCounts::default(),
                 is_active: false,
                 has_threads: false,
             },
@@ -18827,6 +18821,12 @@ async fn init_worktree_sidebar_test(
     cx: &mut TestAppContext,
 ) -> (Arc<FakeFs>, Entity<Sidebar>, &mut gpui::VisualTestContext) {
     init_test(cx);
+    setup_worktree_sidebar(cx).await
+}
+
+async fn setup_worktree_sidebar(
+    cx: &mut TestAppContext,
+) -> (Arc<FakeFs>, Entity<Sidebar>, &mut gpui::VisualTestContext) {
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree("/project", serde_json::json!({ ".git": {}, "src": {} }))
         .await;
@@ -19168,4 +19168,270 @@ async fn test_bare_main_folder_is_not_listed_as_worktree(cx: &mut TestAppContext
     cx.run_until_parked();
 
     assert_eq!(worktree_header_labels(&sidebar, cx), vec!["alfa", "beta"]);
+}
+
+struct WorktreeStatusTest {
+    sidebar: Entity<Sidebar>,
+    multi_workspace: Entity<MultiWorkspace>,
+    main_project: Entity<project::Project>,
+    main_panel: Entity<AgentPanel>,
+    alfa_project: Entity<project::Project>,
+    alfa_workspace: Entity<Workspace>,
+    alfa_panel: Entity<AgentPanel>,
+}
+
+/// Opens `/project`, which stays active, and `/wt/alfa`, each with an agent panel.
+async fn init_worktree_status_test(
+    cx: &mut TestAppContext,
+) -> (WorktreeStatusTest, &mut gpui::VisualTestContext) {
+    use_unique_metadata_databases(cx);
+    agent_ui::test_support::init_test(cx);
+    cx.update(|cx| {
+        ThreadStore::init_global(cx);
+        ThreadMetadataStore::init_global(cx);
+        language_model::LanguageModelRegistry::test(cx);
+    });
+    let (fs, sidebar, cx) = setup_worktree_sidebar(cx).await;
+
+    let multi_workspace = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .multi_workspace
+            .upgrade()
+            .expect("multi workspace should be alive")
+    });
+    let main_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let main_project = main_workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let main_panel = add_agent_panel(&main_workspace, cx);
+
+    let alfa_project = project::Project::test(fs.clone(), ["/wt/alfa".as_ref()], cx).await;
+    alfa_project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    let alfa_workspace = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(alfa_project.clone(), window, cx)
+    });
+    let alfa_panel = add_agent_panel(&alfa_workspace, cx);
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(main_workspace.clone(), None, window, cx);
+    });
+    cx.run_until_parked();
+
+    let test = WorktreeStatusTest {
+        sidebar,
+        multi_workspace,
+        main_project,
+        main_panel,
+        alfa_project,
+        alfa_workspace,
+        alfa_panel,
+    };
+    (test, cx)
+}
+
+/// Starts a thread and leaves its turn running. A panel keeps the first connection it is given,
+/// so threads of the same panel must share one.
+async fn start_running_test_thread(
+    panel: &Entity<AgentPanel>,
+    project: &Entity<project::Project>,
+    connection: &StubAgentConnection,
+    cx: &mut gpui::VisualTestContext,
+) -> acp::SessionId {
+    open_thread_with_connection(panel, connection.clone(), cx);
+    send_message(panel, cx);
+
+    let session_id = active_session_id(panel, cx);
+    save_test_thread_metadata(&session_id, project, cx).await;
+
+    cx.update(|_, cx| {
+        connection.send_update(
+            session_id.clone(),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                "working...".into(),
+            )),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    session_id
+}
+
+fn worktree_row(
+    sidebar: &Entity<Sidebar>,
+    label: &str,
+    cx: &mut gpui::VisualTestContext,
+) -> Option<String> {
+    let needle = format!(" {label} | ");
+    worktree_rows_as_strings(sidebar, cx)
+        .into_iter()
+        .find(|row| row.contains(&needle))
+}
+
+fn toggle_test_worktree(sidebar: &Entity<Sidebar>, label: &str, cx: &mut gpui::VisualTestContext) {
+    let key = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::WorktreeHeader(header) if header.label.as_ref() == label => {
+                    Some(header.key.clone())
+                }
+                _ => None,
+            })
+            .expect("worktree should have a header")
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.toggle_worktree_collapse(&key, cx));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_worktree_header_shows_finished_thread_while_viewing_another(cx: &mut TestAppContext) {
+    let (test, cx) = init_worktree_status_test(cx).await;
+    let main_connection = StubAgentConnection::new();
+    start_running_test_thread(&test.main_panel, &test.main_project, &main_connection, cx).await;
+    let connection = StubAgentConnection::new();
+    let session_id =
+        start_running_test_thread(&test.alfa_panel, &test.alfa_project, &connection, cx).await;
+    updated_entries(&test.sidebar, cx);
+    assert_eq!(
+        worktree_row(&test.sidebar, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 1 | running=1")
+    );
+
+    connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    updated_entries(&test.sidebar, cx);
+    assert_eq!(
+        worktree_row(&test.sidebar, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 1 | finished=1")
+    );
+
+    test.multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(test.alfa_workspace.clone(), None, window, cx);
+    });
+    updated_entries(&test.sidebar, cx);
+    assert_eq!(
+        worktree_row(&test.sidebar, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 1")
+    );
+}
+
+#[gpui::test]
+async fn test_finished_indicator_survives_collapsed_worktree(cx: &mut TestAppContext) {
+    let (test, cx) = init_worktree_status_test(cx).await;
+    let main_connection = StubAgentConnection::new();
+    start_running_test_thread(&test.main_panel, &test.main_project, &main_connection, cx).await;
+    let connection = StubAgentConnection::new();
+    let session_id =
+        start_running_test_thread(&test.alfa_panel, &test.alfa_project, &connection, cx).await;
+    updated_entries(&test.sidebar, cx);
+    toggle_test_worktree(&test.sidebar, "alfa", cx);
+
+    connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    updated_entries(&test.sidebar, cx);
+    updated_entries(&test.sidebar, cx);
+
+    assert_eq!(
+        worktree_row(&test.sidebar, "alfa", cx).as_deref(),
+        Some("  > alfa | alfa | 1 | finished=1")
+    );
+}
+
+#[gpui::test]
+async fn test_worktree_header_shows_all_states_together(cx: &mut TestAppContext) {
+    let (test, cx) = init_worktree_status_test(cx).await;
+    let connection = StubAgentConnection::new();
+    let finished_session_id =
+        start_running_test_thread(&test.alfa_panel, &test.alfa_project, &connection, cx).await;
+    start_running_test_thread(&test.alfa_panel, &test.alfa_project, &connection, cx).await;
+    let waiting_thread = test.alfa_panel.read_with(cx, |panel, cx| {
+        panel
+            .active_agent_thread(cx)
+            .expect("alfa should have an active thread")
+    });
+    updated_entries(&test.sidebar, cx);
+
+    connection.end_turn(finished_session_id, acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    request_test_tool_authorization(&waiting_thread, "tool-call", "allow", cx);
+    updated_entries(&test.sidebar, cx);
+
+    assert_eq!(
+        worktree_row(&test.sidebar, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 2 | waiting=1 finished=1")
+    );
+}
+
+#[gpui::test]
+async fn test_error_reaches_worktree_header(cx: &mut TestAppContext) {
+    let (test, cx) = init_worktree_status_test(cx).await;
+    let connection = StubAgentConnection::new();
+    let session_id =
+        start_running_test_thread(&test.alfa_panel, &test.alfa_project, &connection, cx).await;
+    updated_entries(&test.sidebar, cx);
+
+    connection.end_turn(session_id, acp_v1::StopReason::MaxTokens);
+    cx.run_until_parked();
+    updated_entries(&test.sidebar, cx);
+
+    assert_eq!(
+        worktree_row(&test.sidebar, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 1 | errors=1")
+    );
+}
+
+#[gpui::test]
+async fn test_collapsed_project_sums_worktree_states(cx: &mut TestAppContext) {
+    let (test, cx) = init_worktree_status_test(cx).await;
+    let main_connection = StubAgentConnection::new();
+    start_running_test_thread(&test.main_panel, &test.main_project, &main_connection, cx).await;
+    let waiting_thread = test.main_panel.read_with(cx, |panel, cx| {
+        panel
+            .active_agent_thread(cx)
+            .expect("the main folder should have an active thread")
+    });
+    request_test_tool_authorization(&waiting_thread, "tool-call", "allow", cx);
+    let connection = StubAgentConnection::new();
+    let session_id =
+        start_running_test_thread(&test.alfa_panel, &test.alfa_project, &connection, cx).await;
+    updated_entries(&test.sidebar, cx);
+
+    let project_key = test.sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .expect("project should have a header")
+    });
+    test.sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_collapse(&project_key, window, cx);
+    });
+    cx.run_until_parked();
+    connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    updated_entries(&test.sidebar, cx);
+
+    let status = test.sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader { status, .. } => Some(*status),
+                _ => None,
+            })
+    });
+    assert_eq!(
+        status,
+        Some(StatusCounts {
+            waiting: 1,
+            finished: 1,
+            ..Default::default()
+        })
+    );
 }
