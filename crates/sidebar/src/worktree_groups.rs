@@ -186,6 +186,32 @@ mod tests {
     }
 
     #[test]
+    fn empty_groups_sort_by_name_ignoring_case_and_path() {
+        let groups = group_by_worktree(
+            Vec::new(),
+            &[
+                paths("/main"),
+                paths("/a/zeta"),
+                paths("/b/Yota"),
+                paths("/c/alfa"),
+            ],
+            &paths("/main"),
+            row_paths,
+            row_activity,
+        );
+
+        assert_eq!(
+            group_paths(&groups),
+            vec![
+                paths("/main"),
+                paths("/c/alfa"),
+                paths("/b/Yota"),
+                paths("/a/zeta"),
+            ]
+        );
+    }
+
+    #[test]
     fn status_counts_keep_every_state() {
         let mut counts = StatusCounts::default();
         counts.record(AgentThreadStatus::Running, false);

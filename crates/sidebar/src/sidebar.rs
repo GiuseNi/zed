@@ -83,6 +83,10 @@ use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, OpenRecent};
 
 use zed_actions::agents_sidebar::{FocusSidebarFilter, ToggleThreadSwitcher};
 
+use crate::worktree_groups::{
+    StatusCounts, WorktreeBranch, WorktreeKey, WorktreeRows, group_by_worktree,
+};
+
 use crate::thread_switcher::{
     ThreadSwitcher, ThreadSwitcherEntry, ThreadSwitcherEvent, ThreadSwitcherSelection,
     ThreadSwitcherTerminalEntry, ThreadSwitcherThreadEntry,
@@ -398,8 +402,113 @@ enum ListEntry {
         is_active: bool,
         has_threads: bool,
     },
+    WorktreeHeader(WorktreeHeader),
     Thread(Arc<ThreadEntry>),
     Terminal(TerminalEntry),
+}
+
+#[derive(Clone)]
+struct WorktreeHeader {
+    key: WorktreeKey,
+    project_key: ProjectGroupKey,
+    label: SharedString,
+    label_highlights: Vec<usize>,
+    /// One per folder of the worktree, without repetitions.
+    branches: Vec<WorktreeBranch>,
+    /// Positions within the text of `branch_label()`.
+    branch_highlights: Vec<usize>,
+    tooltip: SharedString,
+    entry_count: usize,
+    status: StatusCounts,
+}
+
+impl WorktreeHeader {
+    fn is_empty(&self) -> bool {
+        self.entry_count == 0
+    }
+
+    fn branch_label(&self) -> Option<SharedString> {
+        let names = self
+            .branches
+            .iter()
+            .filter_map(|branch| match branch {
+                WorktreeBranch::Named(name) => Some(name.as_ref()),
+                WorktreeBranch::Detached => Some("nessun branch"),
+                WorktreeBranch::Unknown => None,
+            })
+            .join(", ");
+        (!names.is_empty()).then(|| names.into())
+    }
+}
+
+struct WorktreeGrouping<'a> {
+    project_key: &'a ProjectGroupKey,
+    branch_by_path: &'a HashMap<PathBuf, WorktreeBranch>,
+    collapsed_worktrees: &'a HashSet<WorktreeKey>,
+    show_collapsed_rows: bool,
+}
+
+impl WorktreeGrouping<'_> {
+    fn header(&self, group: &WorktreeRows<ListEntry>) -> WorktreeHeader {
+        let label = if group.folder_paths == *self.project_key.path_list() {
+            SharedString::from("Cartella principale")
+        } else {
+            let worktrees = group
+                .rows
+                .first()
+                .map(|row| match row {
+                    ListEntry::Thread(thread) => thread.worktrees.as_slice(),
+                    ListEntry::Terminal(terminal) => terminal.worktrees.as_slice(),
+                    ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => &[],
+                })
+                .unwrap_or_default();
+            let mut names = worktrees
+                .iter()
+                .filter_map(|worktree| worktree.worktree_name.as_ref())
+                .unique()
+                .join(", ");
+            if names.is_empty() {
+                names = group
+                    .folder_paths
+                    .ordered_paths()
+                    .filter_map(|path| path.file_name())
+                    .map(|name| name.to_string_lossy())
+                    .join(", ");
+            }
+            names.into()
+        };
+
+        let mut branches = Vec::new();
+        for path in group.folder_paths.ordered_paths() {
+            let branch = self
+                .branch_by_path
+                .get(path)
+                .cloned()
+                .unwrap_or(WorktreeBranch::Unknown);
+            if !branches.contains(&branch) {
+                branches.push(branch);
+            }
+        }
+
+        let mut header = WorktreeHeader {
+            key: WorktreeKey {
+                host: self.project_key.host().cloned(),
+                folder_paths: group.folder_paths.clone(),
+            },
+            project_key: self.project_key.clone(),
+            label,
+            label_highlights: Vec::new(),
+            branches,
+            branch_highlights: Vec::new(),
+            tooltip: root_paths_tooltip(group.folder_paths.ordered_paths()),
+            entry_count: group.rows.len(),
+            status: StatusCounts::default(),
+        };
+        if let Some(branch_label) = header.branch_label() {
+            header.tooltip = format!("{branch_label}\n{}", header.tooltip).into();
+        }
+        header
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,7 +528,7 @@ impl RenameTarget {
                 Self::Terminal(terminal.metadata.terminal_id),
                 terminal.metadata.editable_title(),
             )),
-            ListEntry::ProjectHeader { .. } => None,
+            ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => None,
         }
     }
 }
@@ -445,7 +554,7 @@ impl ActivatableEntry {
                 metadata: terminal.metadata.clone(),
                 workspace: terminal.workspace.clone(),
             }),
-            ListEntry::ProjectHeader { .. } => None,
+            ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => None,
         }
     }
 }
@@ -455,7 +564,9 @@ impl ListEntry {
     fn session_id(&self) -> Option<&acp::SessionId> {
         match self {
             ListEntry::Thread(thread_entry) => thread_entry.metadata.session_id.as_ref(),
-            ListEntry::Terminal(_) | ListEntry::ProjectHeader { .. } => None,
+            ListEntry::Terminal(_)
+            | ListEntry::ProjectHeader { .. }
+            | ListEntry::WorktreeHeader(_) => None,
         }
     }
 
@@ -477,6 +588,7 @@ impl ListEntry {
                 .workspaces_for_project_group(key, cx)
                 .cloned()
                 .collect(),
+            ListEntry::WorktreeHeader(_) => Vec::new(),
         }
     }
 }
@@ -515,6 +627,7 @@ enum EntryShape {
         // `!is_collapsed && !has_threads`).
         is_collapsed: bool,
     },
+    WorktreeHeader(WorktreeKey),
     Thread(ThreadId),
     Terminal(TerminalId),
 }
@@ -930,6 +1043,7 @@ pub struct Sidebar {
     rename_editor: Entity<Editor>,
     list_state: ListState,
     contents: SidebarContents,
+    collapsed_worktrees: HashSet<WorktreeKey>,
     /// The index of the list item that currently has the keyboard focus
     ///
     /// Note: This is NOT the same as the active item.
@@ -1123,6 +1237,7 @@ impl Sidebar {
             rename_editor,
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)),
             contents: SidebarContents::default(),
+            collapsed_worktrees: HashSet::new(),
             selection: None,
             active_entry: None,
             hovered_thread_index: None,
@@ -1175,6 +1290,29 @@ impl Sidebar {
                 mw.serialize(cx);
             });
         }
+    }
+
+    fn is_worktree_collapsed(&self, key: &WorktreeKey) -> bool {
+        self.collapsed_worktrees.contains(key)
+    }
+
+    fn set_worktree_expanded(&mut self, key: &WorktreeKey, expanded: bool, cx: &mut Context<Self>) {
+        if expanded {
+            self.collapsed_worktrees.remove(key);
+        } else {
+            self.collapsed_worktrees.insert(key.clone());
+        }
+        self.serialize(cx);
+    }
+
+    fn toggle_worktree_collapse(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) {
+        // A search shows matching rows regardless, so the toggle would have no visible effect.
+        if self.has_filter_query(cx) {
+            return;
+        }
+        let is_collapsed = self.is_worktree_collapsed(key);
+        self.set_worktree_expanded(key, is_collapsed, cx);
+        self.update_entries(cx);
     }
 
     fn is_active_workspace(&self, workspace: &Entity<Workspace>, cx: &App) -> bool {
@@ -1668,27 +1806,42 @@ impl Sidebar {
         let path_detail_map: HashMap<PathBuf, usize> =
             all_paths.into_iter().zip(path_details).collect();
 
-        let mut branch_by_path: HashMap<PathBuf, SharedString> = HashMap::new();
+        let mut branch_by_path: HashMap<PathBuf, WorktreeBranch> = HashMap::new();
         for ws in &workspaces {
             let project = ws.read(cx).project().read(cx);
             for repo in project.repositories(cx).values() {
                 let snapshot = repo.read(cx).snapshot();
-                if let Some(branch) = &snapshot.branch {
-                    branch_by_path.insert(
-                        snapshot.work_directory_abs_path.to_path_buf(),
-                        SharedString::from(Arc::<str>::from(branch.name())),
-                    );
+                let branch = match &snapshot.branch {
+                    Some(branch) => Some(WorktreeBranch::Named(SharedString::from(
+                        Arc::<str>::from(branch.name()),
+                    ))),
+                    // Without a head commit the repository may still be loading.
+                    None => snapshot
+                        .head_commit
+                        .is_some()
+                        .then_some(WorktreeBranch::Detached),
+                };
+                if let Some(branch) = branch {
+                    branch_by_path.insert(snapshot.work_directory_abs_path.to_path_buf(), branch);
                 }
                 for linked_wt in snapshot.linked_worktrees() {
-                    if let Some(branch) = linked_wt.branch_name() {
-                        branch_by_path.insert(
-                            linked_wt.path.clone(),
-                            SharedString::from(Arc::<str>::from(branch)),
-                        );
-                    }
+                    let branch = match linked_wt.branch_name() {
+                        Some(name) => {
+                            WorktreeBranch::Named(SharedString::from(Arc::<str>::from(name)))
+                        }
+                        None => WorktreeBranch::Detached,
+                    };
+                    branch_by_path.insert(linked_wt.path.clone(), branch);
                 }
             }
         }
+        let branch_names: HashMap<PathBuf, SharedString> = branch_by_path
+            .iter()
+            .filter_map(|(path, branch)| match branch {
+                WorktreeBranch::Named(name) => Some((path.clone(), name.clone())),
+                WorktreeBranch::Detached | WorktreeBranch::Unknown => None,
+            })
+            .collect();
 
         for group in &groups {
             let group_key = &group.key;
@@ -1712,7 +1865,7 @@ impl Sidebar {
             let make_terminal_entry =
                 |metadata: TerminalThreadMetadata, workspace: ThreadEntryWorkspace| {
                     let worktrees =
-                        worktree_info_from_thread_paths(&metadata.worktree_paths, &branch_by_path);
+                        worktree_info_from_thread_paths(&metadata.worktree_paths, &branch_names);
                     let has_notification =
                         live_notified_terminal_ids.contains(&metadata.terminal_id);
                     TerminalEntry {
@@ -1818,7 +1971,7 @@ impl Sidebar {
                     |row: ThreadMetadata, workspace: ThreadEntryWorkspace| -> Arc<ThreadEntry> {
                         let (icon, icon_from_external_svg) = resolve_agent_icon(&row.agent_id);
                         let worktrees =
-                            worktree_info_from_thread_paths(&row.worktree_paths, &branch_by_path);
+                            worktree_info_from_thread_paths(&row.worktree_paths, &branch_names);
                         // Start drafts as `WithContent`; the post-processing
                         // pass below downgrades them to `Empty` if no draft
                         // label can be derived.
@@ -2066,6 +2219,21 @@ impl Sidebar {
             };
             let has_threads = has_visible_rows || has_stored_thread_rows;
 
+            // Decided before search filtering, so that headers don't come and go while typing.
+            let has_worktree_headers = terminals
+                .iter()
+                .map(|terminal| terminal.metadata.folder_paths())
+                .chain(threads.iter().map(|thread| thread.metadata.folder_paths()))
+                .unique()
+                .nth(1)
+                .is_some();
+            let worktree_grouping = has_worktree_headers.then(|| WorktreeGrouping {
+                project_key: group_key,
+                branch_by_path: &branch_by_path,
+                collapsed_worktrees: &self.collapsed_worktrees,
+                show_collapsed_rows: !query.is_empty(),
+            });
+
             if !query.is_empty() {
                 let workspace_highlight_positions =
                     fuzzy_match_positions(&query, &label).unwrap_or_default();
@@ -2151,6 +2319,7 @@ impl Sidebar {
                     &mut entries,
                     matched_terminals,
                     matched_threads,
+                    worktree_grouping,
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -2201,6 +2370,7 @@ impl Sidebar {
                     &mut entries,
                     terminals,
                     threads,
+                    worktree_grouping,
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -2311,19 +2481,47 @@ impl Sidebar {
         &'a self,
         multi_workspace: &'a MultiWorkspace,
     ) -> impl Iterator<Item = EntryShape> + 'a {
-        self.contents.entries.iter().map(move |entry| match entry {
-            ListEntry::ProjectHeader {
-                key, has_threads, ..
-            } => EntryShape::ProjectHeader {
-                key: key.clone(),
-                has_threads: *has_threads,
-                is_collapsed: multi_workspace
-                    .group_state_by_key(key)
-                    .map(|state| !state.expanded)
-                    .unwrap_or(false),
-            },
-            ListEntry::Thread(thread) => EntryShape::Thread(thread.metadata.thread_id),
-            ListEntry::Terminal(terminal) => EntryShape::Terminal(terminal.metadata.terminal_id),
+        self.contents
+            .entries
+            .iter()
+            .enumerate()
+            .map(move |(ix, entry)| match entry {
+                ListEntry::ProjectHeader {
+                    key, has_threads, ..
+                } => EntryShape::ProjectHeader {
+                    key: key.clone(),
+                    has_threads: *has_threads || self.is_followed_by_worktree_header(ix),
+                    is_collapsed: multi_workspace
+                        .group_state_by_key(key)
+                        .map(|state| !state.expanded)
+                        .unwrap_or(false),
+                },
+                ListEntry::WorktreeHeader(header) => EntryShape::WorktreeHeader(header.key.clone()),
+                ListEntry::Thread(thread) => EntryShape::Thread(thread.metadata.thread_id),
+                ListEntry::Terminal(terminal) => {
+                    EntryShape::Terminal(terminal.metadata.terminal_id)
+                }
+            })
+    }
+
+    fn is_followed_by_worktree_header(&self, project_header_ix: usize) -> bool {
+        matches!(
+            self.contents.entries.get(project_header_ix + 1),
+            Some(ListEntry::WorktreeHeader(_))
+        )
+    }
+
+    fn is_under_worktree_header(&self, ix: usize) -> bool {
+        self.contents.entries.get(..ix).is_some_and(|preceding| {
+            preceding
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    ListEntry::ProjectHeader { .. } => Some(false),
+                    ListEntry::WorktreeHeader(_) => Some(true),
+                    ListEntry::Thread(_) | ListEntry::Terminal(_) => None,
+                })
+                .unwrap_or(false)
         })
     }
 
@@ -2471,6 +2669,9 @@ impl Sidebar {
                     cx,
                 )
             }
+            ListEntry::WorktreeHeader(header) => {
+                self.render_worktree_header(ix, header, is_selected, cx)
+            }
             ListEntry::Thread(thread) => self.render_thread(ix, thread, is_active, is_selected, cx),
             ListEntry::Terminal(terminal) => {
                 self.render_terminal(ix, terminal, is_active, is_selected, cx)
@@ -2487,6 +2688,80 @@ impl Sidebar {
         } else {
             rendered
         }
+    }
+
+    fn render_worktree_header(
+        &self,
+        ix: usize,
+        header: &WorktreeHeader,
+        is_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let has_filter = self.has_filter_query(cx);
+        let is_collapsed = !has_filter && self.is_worktree_collapsed(&header.key);
+        let disclosure_icon = if is_collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        let key = header.key.clone();
+        let color = cx.theme().colors();
+
+        h_flex()
+            .id(SharedString::from(format!("worktree-header-{ix}")))
+            .h(Tab::content_height(cx))
+            .w_full()
+            .pl_4()
+            .pr_2()
+            .gap_1()
+            .border_1()
+            .border_r_2()
+            .map(|this| {
+                if is_focused {
+                    this.border_color(color.panel_focused_border)
+                } else {
+                    this.border_color(gpui::transparent_black())
+                }
+            })
+            .when(!has_filter, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(color.ghost_element_hover))
+            })
+            .when(!has_filter && !header.is_empty(), |this| {
+                this.child(
+                    Icon::new(disclosure_icon)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .child(
+                HighlightedLabel::new(header.label.clone(), header.label_highlights.clone())
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .when(is_collapsed, |this| {
+                this.child(
+                    Label::new(header.entry_count.to_string())
+                        .size(LabelSize::Small)
+                        .color(Color::Placeholder),
+                )
+            })
+            .child(h_flex().flex_1().min_w_0().justify_end().when_some(
+                header.branch_label(),
+                |this, branch_label| {
+                    this.child(
+                        HighlightedLabel::new(branch_label, header.branch_highlights.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Placeholder)
+                            .truncate(),
+                    )
+                },
+            ))
+            .tooltip(Tooltip::text(header.tooltip.clone()))
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.toggle_worktree_collapse(&key, cx);
+            }))
+            .into_any_element()
     }
 
     fn render_remote_project_icon(
@@ -2722,7 +2997,7 @@ impl Sidebar {
             )
             .block_mouse_except_scroll();
 
-        if !is_collapsed && !has_threads {
+        if !is_collapsed && !has_threads && !self.is_followed_by_worktree_header(ix) {
             v_flex()
                 .w_full()
                 .child(header)
@@ -3935,6 +4210,10 @@ impl Sidebar {
                 let key = key.clone();
                 self.toggle_collapse(&key, window, cx);
             }
+            ListEntry::WorktreeHeader(header) => {
+                let key = header.key.clone();
+                self.toggle_worktree_collapse(&key, cx);
+            }
             ListEntry::Thread(thread) => {
                 let metadata = thread.metadata.clone();
                 match &thread.workspace {
@@ -4643,7 +4922,7 @@ impl Sidebar {
                     self.update_entries(cx);
                 }
             }
-            Some(ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
+            Some(ListEntry::WorktreeHeader(_) | ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
                 for i in (0..ix).rev() {
                     if let Some(ListEntry::ProjectHeader { key, .. }) = self.contents.entries.get(i)
                     {
@@ -4670,12 +4949,14 @@ impl Sidebar {
         // Find the group header for the current selection.
         let header_ix = match self.contents.entries.get(ix) {
             Some(ListEntry::ProjectHeader { .. }) => Some(ix),
-            Some(ListEntry::Thread(_) | ListEntry::Terminal(_)) => (0..ix).rev().find(|&i| {
-                matches!(
-                    self.contents.entries.get(i),
-                    Some(ListEntry::ProjectHeader { .. })
-                )
-            }),
+            Some(ListEntry::WorktreeHeader(_) | ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
+                (0..ix).rev().find(|&i| {
+                    matches!(
+                        self.contents.entries.get(i),
+                        Some(ListEntry::ProjectHeader { .. })
+                    )
+                })
+            }
             None => None,
         };
 
@@ -6100,6 +6381,7 @@ impl Sidebar {
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
         threads: Vec<Arc<ThreadEntry>>,
+        worktree_grouping: Option<WorktreeGrouping>,
         current_session_ids: &mut HashSet<acp::SessionId>,
         current_thread_ids: &mut HashSet<agent_ui::ThreadId>,
     ) {
@@ -6110,7 +6392,18 @@ impl Sidebar {
                 }
                 ListEntry::Thread(thread) => Sidebar::thread_display_time(&thread.metadata),
                 ListEntry::Terminal(terminal) => terminal.metadata.created_at,
-                ListEntry::ProjectHeader { .. } => unreachable!(),
+                ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => {
+                    DateTime::<Utc>::MIN_UTC
+                }
+            }
+        }
+
+        fn folder_paths(entry: &ListEntry) -> &PathList {
+            match entry {
+                ListEntry::Thread(thread) => thread.metadata.folder_paths(),
+                ListEntry::Terminal(terminal) => terminal.metadata.folder_paths(),
+                ListEntry::ProjectHeader { key, .. } => key.path_list(),
+                ListEntry::WorktreeHeader(header) => &header.key.folder_paths,
             }
         }
 
@@ -6118,16 +6411,38 @@ impl Sidebar {
             .into_iter()
             .map(ListEntry::Terminal)
             .chain(threads.into_iter().map(ListEntry::Thread))
-            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)));
+            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)))
+            .collect::<Vec<_>>();
 
-        for entry in row_entries {
-            if let ListEntry::Thread(thread) = &entry {
+        // Rows hidden by a collapsed worktree count too, or their notifications would be dropped.
+        for entry in &row_entries {
+            if let ListEntry::Thread(thread) = entry {
                 if let Some(session_id) = &thread.metadata.session_id {
                     current_session_ids.insert(session_id.clone());
                 }
                 current_thread_ids.insert(thread.metadata.thread_id);
             }
-            entries.push(entry);
+        }
+
+        let Some(grouping) = worktree_grouping else {
+            entries.extend(row_entries);
+            return;
+        };
+        let groups = group_by_worktree(
+            row_entries,
+            &[],
+            grouping.project_key.path_list(),
+            folder_paths,
+            display_time,
+        );
+        for group in groups {
+            let header = grouping.header(&group);
+            let show_rows =
+                grouping.show_collapsed_rows || !grouping.collapsed_worktrees.contains(&header.key);
+            entries.push(ListEntry::WorktreeHeader(header));
+            if show_rows {
+                entries.extend(group.rows);
+            }
         }
     }
 
@@ -6168,6 +6483,7 @@ impl Sidebar {
                     current_header_key = Some(key.clone());
                     None
                 }
+                ListEntry::WorktreeHeader(_) => None,
                 ListEntry::Thread(thread) => {
                     if thread.draft == Some(DraftKind::Empty) {
                         return None;
@@ -6574,10 +6890,14 @@ impl Sidebar {
             format_history_entry_timestamp(Self::thread_display_time(&thread.metadata)).into()
         };
 
-        let worktrees = apply_worktree_label_mode(
-            thread.worktrees.clone(),
-            cx.flag_value::<AgentThreadWorktreeLabelFlag>(),
-        );
+        let worktrees = if self.is_under_worktree_header(ix) {
+            Vec::new()
+        } else {
+            apply_worktree_label_mode(
+                thread.worktrees.clone(),
+                cx.flag_value::<AgentThreadWorktreeLabelFlag>(),
+            )
+        };
 
         let (icon, icon_svg) = if is_draft {
             (IconName::Circle, None)
@@ -6902,10 +7222,14 @@ impl Sidebar {
         let metadata = terminal.metadata.clone();
         let workspace = terminal.workspace.clone();
         let focus_handle = self.focus_handle.clone();
-        let worktrees = apply_worktree_label_mode(
-            terminal.worktrees.clone(),
-            cx.flag_value::<AgentThreadWorktreeLabelFlag>(),
-        );
+        let worktrees = if self.is_under_worktree_header(ix) {
+            Vec::new()
+        } else {
+            apply_worktree_label_mode(
+                terminal.worktrees.clone(),
+                cx.flag_value::<AgentThreadWorktreeLabelFlag>(),
+            )
+        };
         let is_renaming =
             self.rename_target == Some(RenameTarget::Terminal(terminal.metadata.terminal_id));
         let rename_title_editor = is_renaming.then(|| self.render_rename_title_editor(cx));
@@ -7398,7 +7722,7 @@ impl Sidebar {
         let ix = self.selection?;
         match self.contents.entries.get(ix) {
             Some(ListEntry::ProjectHeader { key, .. }) => Some(key.clone()),
-            Some(ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
+            Some(ListEntry::WorktreeHeader(_) | ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
                 (0..ix)
                     .rev()
                     .find_map(|i| match self.contents.entries.get(i) {
@@ -7590,7 +7914,7 @@ impl Sidebar {
                 let workspace = terminal.workspace.clone();
                 self.activate_terminal_entry(metadata, workspace, true, window, cx);
             }
-            ListEntry::ProjectHeader { .. } => {}
+            ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => {}
         }
     }
 

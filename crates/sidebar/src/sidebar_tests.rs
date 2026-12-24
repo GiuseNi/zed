@@ -202,6 +202,7 @@ fn assert_remote_project_integration_sidebar_state(
                     "expected the only sidebar project header to be `project`"
                 );
             }
+            ListEntry::WorktreeHeader(_) => {}
             ListEntry::Thread(thread)
                 if thread.metadata.session_id.as_ref() == Some(main_thread_id) =>
             {
@@ -1459,7 +1460,7 @@ fn visible_entries_as_strings(
             .entries
             .iter()
             .enumerate()
-            .map(|(ix, entry)| {
+            .filter_map(|(ix, entry)| {
                 let selected = if sidebar.selection == Some(ix) {
                     "  <== selected"
                 } else {
@@ -1472,8 +1473,9 @@ fn visible_entries_as_strings(
                         } else {
                             "v"
                         };
-                        format!("{} [{}]{}", icon, label, selected)
+                        Some(format!("{} [{}]{}", icon, label, selected))
                     }
+                    ListEntry::WorktreeHeader(_) => None,
                     ListEntry::Thread(thread) => {
                         let title = thread.metadata.display_title();
                         let worktree = format_linked_worktree_chips(&thread.worktrees);
@@ -1494,13 +1496,15 @@ fn visible_entries_as_strings(
                             } else {
                                 ""
                             };
-                            format!("  {title}{worktree}{live}{status_str}{notified}{selected}")
+                            Some(format!(
+                                "  {title}{worktree}{live}{status_str}{notified}{selected}"
+                            ))
                         }
                     }
                     ListEntry::Terminal(terminal) => {
                         let title = terminal.metadata.display_title();
                         let worktree = format_linked_worktree_chips(&terminal.worktrees);
-                        format!("  {title}{worktree}{selected}")
+                        Some(format!("  {title}{worktree}{selected}"))
                     }
                 }
             })
@@ -7484,7 +7488,9 @@ async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_ag
                     thread.metadata.thread_id,
                     thread.metadata.display_title(),
                 )),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::WorktreeHeader(_)
+                | ListEntry::Terminal(_) => None,
             })
             .expect("sidebar should have a thread entry")
     });
@@ -7570,7 +7576,9 @@ async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_ag
             .iter()
             .find_map(|entry| match entry {
                 ListEntry::Thread(thread) => Some(thread),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::WorktreeHeader(_)
+                | ListEntry::Terminal(_) => None,
             })
             .expect("renamed thread should match the search");
         let title = thread.metadata.display_title();
@@ -7609,7 +7617,9 @@ async fn test_rename_selected_thread_action_renames_selected_thread(cx: &mut Tes
             .enumerate()
             .find_map(|(ix, entry)| match entry {
                 ListEntry::Thread(thread) => Some((ix, thread.metadata.thread_id)),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::WorktreeHeader(_)
+                | ListEntry::Terminal(_) => None,
             })
             .expect("sidebar should have a thread entry")
     });
@@ -9681,6 +9691,7 @@ async fn test_clicking_worktree_thread_does_not_briefly_render_as_separate_proje
                         "expected the only sidebar project header to be `project`"
                     );
                 }
+                ListEntry::WorktreeHeader(_) => {}
                 ListEntry::Thread(thread)
                     if thread.metadata.title.as_ref().map(|t| t.as_ref()) == Some("WT Thread")
                         && thread
@@ -9803,10 +9814,16 @@ async fn test_clicking_absorbed_worktree_thread_activates_worktree_workspace(
     assert!(entries.contains(&"  Main Thread".to_string()));
     assert!(entries.contains(&"  WT Thread {wt-feature-a}".to_string()));
 
-    let wt_thread_index = entries
-        .iter()
-        .position(|e| e.contains("WT Thread"))
-        .expect("should find the worktree thread entry");
+    let wt_thread_index = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(entry, ListEntry::Thread(thread) if thread.metadata.display_title().as_ref() == "WT Thread")
+            })
+            .expect("should find the worktree thread entry")
+    });
 
     assert_eq!(
         multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
@@ -14826,8 +14843,8 @@ async fn test_unused_legacy_delta_headers_follow_their_threads(cx: &mut TestAppC
         visible_entries_as_strings(&sidebar, cx),
         vec![
             "v [two]",
-            "  two {.dotfiles}",
             "  container",
+            "  two {.dotfiles}",
             "v [.dotfiles]",
             "  one {one}",
             "v [other]",
@@ -14851,7 +14868,7 @@ async fn test_unused_legacy_delta_headers_follow_their_threads(cx: &mut TestAppC
 
     assert_eq!(
         visible_entries_as_strings(&sidebar, cx),
-        vec!["v [two]", "  two {.dotfiles}", "  container", "v [other]"]
+        vec!["v [two]", "  container", "  two {.dotfiles}", "v [other]"]
     );
 
     let checkout_project =
@@ -15349,8 +15366,8 @@ async fn test_worktree_add_only_regroups_threads_for_changed_workspace(cx: &mut 
         visible_entries_as_strings(&sidebar, cx),
         vec![
             "v [project]",
-            "  Worktree Thread {wt-feature}",
             "  Main Thread",
+            "  Worktree Thread {wt-feature}",
         ]
     );
 
@@ -18695,4 +18712,259 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext) 
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     cx.run_until_parked();
     visible_entries_as_strings(sidebar, cx)
+}
+
+fn worktree_rows_as_strings(
+    sidebar: &Entity<Sidebar>,
+    cx: &mut gpui::VisualTestContext,
+) -> Vec<String> {
+    sidebar.read_with(cx, |sidebar, cx| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                ListEntry::ProjectHeader { label, key, .. } => {
+                    let icon = if sidebar.is_group_collapsed(key, cx) {
+                        ">"
+                    } else {
+                        "v"
+                    };
+                    format!("{icon} [{label}]")
+                }
+                ListEntry::WorktreeHeader(header) => {
+                    let icon = if sidebar.is_worktree_collapsed(&header.key) {
+                        ">"
+                    } else if header.is_empty() {
+                        "-"
+                    } else {
+                        "v"
+                    };
+                    let branch = header.branch_label().unwrap_or_else(|| "?".into());
+                    let mut row = format!(
+                        "  {icon} {} | {branch} | {}",
+                        header.label, header.entry_count
+                    );
+                    let statuses = [
+                        ("waiting", header.status.waiting),
+                        ("errors", header.status.errors),
+                        ("finished", header.status.finished),
+                        ("running", header.status.running),
+                    ]
+                    .into_iter()
+                    .filter(|(_, count)| *count > 0)
+                    .map(|(name, count)| format!("{name}={count}"))
+                    .collect::<Vec<_>>();
+                    if !statuses.is_empty() {
+                        row.push_str(" | ");
+                        row.push_str(&statuses.join(" "));
+                    }
+                    row
+                }
+                ListEntry::Thread(thread) => format!("    {}", thread.metadata.display_title()),
+                ListEntry::Terminal(terminal) => {
+                    format!("    {}", terminal.metadata.display_title())
+                }
+            })
+            .collect()
+    })
+}
+
+async fn init_worktree_sidebar_test(
+    cx: &mut TestAppContext,
+) -> (Arc<FakeFs>, Entity<Sidebar>, &mut gpui::VisualTestContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", serde_json::json!({ ".git": {}, "src": {} }))
+        .await;
+    fs.set_branch_name(Path::new("/project/.git"), Some("main"));
+    for (name, sha) in [("alfa", "aaa"), ("beta", "bbb")] {
+        fs.add_linked_worktree_for_repo(
+            Path::new("/project/.git"),
+            false,
+            git::repository::Worktree {
+                path: PathBuf::from(format!("/wt/{name}")),
+                ref_name: Some(format!("refs/heads/{name}").into()),
+                sha: sha.into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+    }
+    // The fake only creates worktrees on a branch, so detach `beta` afterwards.
+    fs.insert_file("/project/.git/worktrees/beta/HEAD", b"bbb".to_vec())
+        .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    (fs, sidebar, cx)
+}
+
+fn save_worktree_test_threads(cx: &mut TestAppContext) {
+    for (title, folder_path, day) in [
+        ("Main", "/project", 1),
+        ("Alfa", "/wt/alfa", 2),
+        ("Beta", "/wt/beta", 3),
+    ] {
+        save_thread_metadata_with_main_paths(
+            title,
+            title,
+            PathList::new(&[PathBuf::from(folder_path)]),
+            PathList::new(&[PathBuf::from("/project")]),
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, day, 0, 0, 0).unwrap(),
+            cx,
+        );
+    }
+}
+
+const WORKTREE_TEST_ROWS: [&str; 7] = [
+    "v [project]",
+    "  v Cartella principale | main | 1",
+    "    Main",
+    "  v beta | nessun branch | 1",
+    "    Beta",
+    "  v alfa | alfa | 1",
+    "    Alfa",
+];
+
+#[gpui::test]
+async fn test_worktree_headers_group_threads(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec![
+            "v [project]",
+            "  v Cartella principale | main | 1",
+            "    Main",
+            "  v beta | nessun branch | 1",
+            "    Beta",
+            "  v alfa | alfa | 1",
+            "    Alfa",
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_single_worktree_project_has_no_worktree_header(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", serde_json::json!({ ".git": {}, "src": {} }))
+        .await;
+    fs.set_branch_name(Path::new("/project/.git"), Some("main"));
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_named_thread_metadata("main", "Main", &project, cx).await;
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec!["v [project]", "    Main"]
+    );
+}
+
+#[gpui::test]
+async fn test_worktree_header_follows_branch_change(cx: &mut TestAppContext) {
+    let (fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+
+    fs.set_branch_name(Path::new("/project/.git"), Some("nuovo"));
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx)
+            .get(1)
+            .map(String::as_str),
+        Some("  v Cartella principale | nuovo | 1")
+    );
+}
+
+#[gpui::test]
+async fn test_collapsed_worktree_hides_only_its_rows(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+
+    let alfa_key = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::WorktreeHeader(header) if header.label.as_ref() == "alfa" => {
+                    Some(header.key.clone())
+                }
+                _ => None,
+            })
+            .expect("alfa should have a header")
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.toggle_worktree_collapse(&alfa_key, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec![
+            "v [project]",
+            "  v Cartella principale | main | 1",
+            "    Main",
+            "  v beta | nessun branch | 1",
+            "    Beta",
+            "  > alfa | alfa | 1",
+        ]
+    );
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.toggle_worktree_collapse(&alfa_key, cx)
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        WORKTREE_TEST_ROWS.to_vec()
+    );
+}
+
+#[gpui::test]
+async fn test_terminals_are_grouped_by_worktree(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    save_terminal_metadata_with_main_paths(
+        "Terminale",
+        PathList::new(&[PathBuf::from("/wt/alfa")]),
+        PathList::new(&[PathBuf::from("/project")]),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        cx,
+    );
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec![
+            "v [project]",
+            "  v Cartella principale | main | 1",
+            "    Main",
+            "  v beta | nessun branch | 1",
+            "    Beta",
+            "  v alfa | alfa | 2",
+            "    Alfa",
+            "    Terminale",
+        ]
+    );
 }
