@@ -2177,6 +2177,7 @@ async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppCon
         width: Some(400.0),
         width_set_by_user: true,
         active_view: SerializedSidebarView::History,
+        ..Default::default()
     })
     .expect("serialization should succeed");
 
@@ -19771,4 +19772,187 @@ async fn test_confirm_on_worktree_with_threads_toggles_it(cx: &mut TestAppContex
             .expect("multi workspace should be alive");
         assert_eq!(multi_workspace.read(cx).workspaces().count(), 1);
     });
+}
+
+fn serialized_test_state(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext) -> String {
+    sidebar
+        .read_with(cx, |sidebar, cx| sidebar.serialized_state(cx))
+        .expect("serialized_state should return Some")
+}
+
+fn test_multi_workspace(
+    sidebar: &Entity<Sidebar>,
+    cx: &mut gpui::VisualTestContext,
+) -> Entity<MultiWorkspace> {
+    sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .multi_workspace
+            .upgrade()
+            .expect("multi workspace should be alive")
+    })
+}
+
+/// Stands for the sidebar of the next session.
+fn restore_test_sidebar(
+    sidebar: &Entity<Sidebar>,
+    state: &str,
+    cx: &mut gpui::VisualTestContext,
+) -> Entity<Sidebar> {
+    let multi_workspace = test_multi_workspace(sidebar, cx);
+    let restored = cx.update(|window, cx| cx.new(|cx| Sidebar::new(multi_workspace, window, cx)));
+    restored.update_in(cx, |sidebar, window, cx| {
+        sidebar.restore_serialized_state(state, window, cx);
+    });
+    cx.run_until_parked();
+    restored
+}
+
+fn test_thread_metadata(session_id: &str, cx: &mut gpui::VisualTestContext) -> ThreadMetadata {
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new(Arc::from(session_id)))
+            .cloned()
+            .expect("the thread should be stored")
+    })
+}
+
+fn state_with_finished_threads(thread_ids: Vec<ThreadId>) -> String {
+    serde_json::to_string(&SerializedSidebar {
+        notified_threads: thread_ids,
+        ..Default::default()
+    })
+    .expect("serialization should succeed")
+}
+
+#[gpui::test]
+async fn test_collapsed_worktrees_survive_restart(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    toggle_test_worktree(&sidebar, "alfa", cx);
+
+    let state = serialized_test_state(&sidebar, cx);
+    let restored = restore_test_sidebar(&sidebar, &state, cx);
+
+    assert_eq!(
+        worktree_row(&restored, "alfa", cx).as_deref(),
+        Some("  > alfa | alfa | 1")
+    );
+    assert_eq!(
+        worktree_row(&restored, "beta", cx).as_deref(),
+        Some("  v beta | nessun branch | 1")
+    );
+}
+
+#[gpui::test]
+async fn test_finished_indicator_survives_restart(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    let thread_id = test_thread_metadata("Alfa", cx).thread_id;
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.contents.notified_threads.insert(thread_id);
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
+
+    let state = serialized_test_state(&sidebar, cx);
+    let restored = restore_test_sidebar(&sidebar, &state, cx);
+
+    assert_eq!(
+        worktree_row(&restored, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 1 | finished=1")
+    );
+    restored.read_with(cx, |sidebar, cx| {
+        assert!(sidebar.has_notifications(cx));
+    });
+}
+
+#[gpui::test]
+async fn test_finished_indicator_waits_for_thread_store(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    let metadata = test_thread_metadata("Alfa", cx);
+    let thread_id = metadata.thread_id;
+    let state = state_with_finished_threads(vec![thread_id]);
+    let multi_workspace = test_multi_workspace(&sidebar, cx);
+
+    // Nothing inside this update lets the new store finish loading.
+    let restored = cx.update(|window, cx| {
+        ThreadMetadataStore::init_global(cx);
+        let restored = cx.new(|cx| Sidebar::new(multi_workspace, window, cx));
+        restored.update(cx, |sidebar, cx| {
+            sidebar.restore_serialized_state(&state, window, cx);
+            sidebar.update_entries(cx);
+
+            assert!(!ThreadMetadataStore::global(cx).read(cx).is_loaded());
+            assert!(sidebar.restored_notified_threads.contains(&thread_id));
+            assert!(!sidebar.has_notifications(cx));
+        });
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx));
+        restored
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_row(&restored, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 1 | finished=1")
+    );
+}
+
+#[gpui::test]
+async fn test_finished_indicator_of_archived_thread_is_dropped(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    // Its project is not open, so its indicator has to be kept for later.
+    save_thread_metadata_with_main_paths(
+        "Altrove",
+        "Altrove",
+        PathList::new(&[PathBuf::from("/elsewhere")]),
+        PathList::new(&[PathBuf::from("/elsewhere")]),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 4, 0, 0, 0).unwrap(),
+        cx,
+    );
+    cx.run_until_parked();
+    let archived_thread_id = test_thread_metadata("Alfa", cx).thread_id;
+    let elsewhere_thread_id = test_thread_metadata("Altrove", cx).thread_id;
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            assert!(store.is_loaded());
+            store.archive(archived_thread_id, None, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let state = state_with_finished_threads(vec![archived_thread_id, elsewhere_thread_id]);
+    let restored = restore_test_sidebar(&sidebar, &state, cx);
+
+    restored.read_with(cx, |sidebar, cx| {
+        assert!(!sidebar.has_notifications(cx));
+    });
+    let saved: SerializedSidebar = serde_json::from_str(&serialized_test_state(&restored, cx))
+        .expect("the state should deserialize");
+    assert_eq!(saved.notified_threads, vec![elsewhere_thread_id]);
+}
+
+#[gpui::test]
+async fn test_legacy_sidebar_state_still_loads(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+
+    let restored = restore_test_sidebar(&sidebar, r#"{"width":420.0}"#, cx);
+
+    restored.read_with(cx, |sidebar, cx| {
+        assert_eq!(sidebar.width, px(420.0));
+        assert!(sidebar.collapsed_worktrees.is_empty());
+        assert!(sidebar.restored_notified_threads.is_empty());
+        assert!(!sidebar.has_notifications(cx));
+    });
+    assert_eq!(
+        worktree_row(&restored, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 1")
+    );
 }

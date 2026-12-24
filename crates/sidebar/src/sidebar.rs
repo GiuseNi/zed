@@ -65,7 +65,7 @@ use ui::{
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 use util::ResultExt as _;
-use util::path_list::PathList;
+use util::path_list::{PathList, SerializedPathList};
 use util::paths::PathExt as _;
 use workspace::notifications::NotifyTaskExt as _;
 use workspace::{
@@ -141,6 +141,32 @@ struct SerializedSidebar {
     width_set_by_user: bool,
     #[serde(default)]
     active_view: SerializedSidebarView,
+    #[serde(default, deserialize_with = "deserialize_readable_items")]
+    collapsed_worktrees: Vec<SerializedWorktreeKey>,
+    #[serde(default, deserialize_with = "deserialize_readable_items")]
+    notified_threads: Vec<ThreadId>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SerializedWorktreeKey {
+    host: Option<RemoteConnectionOptions>,
+    folder_paths: SerializedPathList,
+}
+
+// An error here would discard the whole sidebar state, width included.
+fn deserialize_readable_items<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let items = serde_json::from_value::<Vec<serde_json::Value>>(value)
+        .log_err()
+        .unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<T>(item).log_err())
+        .collect())
 }
 
 #[derive(Debug, Default)]
@@ -867,6 +893,35 @@ fn known_worktree_paths(
     )
 }
 
+fn stored_group_thread_ids(
+    group_key: &ProjectGroupKey,
+    group_workspaces: &[Entity<Workspace>],
+    linked_worktree_path_lists: &[PathList],
+    cx: &App,
+) -> HashSet<ThreadId> {
+    // The same folders the loaded path looks up, or legacy threads would be missed.
+    let folder_path_lists = std::iter::once(group_key.path_list().clone())
+        .chain(
+            group_workspaces
+                .iter()
+                .map(|workspace| workspace_path_list(workspace, cx))
+                .filter(|path_list| !path_list.paths().is_empty()),
+        )
+        .chain(linked_worktree_path_lists.iter().cloned())
+        .collect::<Vec<_>>();
+    let group_host = group_key.host();
+    let store = ThreadMetadataStore::global(cx).read(cx);
+    store
+        .entries_for_main_worktree_path(group_key.path_list(), group_host)
+        .chain(
+            folder_path_lists
+                .iter()
+                .flat_map(|path_list| store.entries_for_path(path_list, group_host)),
+        )
+        .map(|metadata| metadata.thread_id)
+        .collect()
+}
+
 fn linked_worktree_path_lists(linked_worktrees: &[git::repository::Worktree]) -> Vec<PathList> {
     let mut linked_worktree_paths = linked_worktrees
         .iter()
@@ -1298,6 +1353,8 @@ pub struct Sidebar {
     list_state: ListState,
     contents: SidebarContents,
     collapsed_worktrees: HashSet<WorktreeKey>,
+    /// Finished threads saved by an earlier session whose project has not been listed yet.
+    restored_notified_threads: HashSet<ThreadId>,
     /// The index of the list item that currently has the keyboard focus
     ///
     /// Note: This is NOT the same as the active item.
@@ -1496,6 +1553,7 @@ impl Sidebar {
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)),
             contents: SidebarContents::default(),
             collapsed_worktrees: HashSet::new(),
+            restored_notified_threads: HashSet::new(),
             selection: None,
             active_entry: None,
             hovered_thread_index: None,
@@ -2115,6 +2173,7 @@ impl Sidebar {
         let query = self.filter_editor.read(cx).text(cx);
 
         let previous = mem::take(&mut self.contents);
+        let mut restored_notified_threads = mem::take(&mut self.restored_notified_threads);
 
         let old_statuses = &self.live_thread_statuses;
 
@@ -2323,6 +2382,20 @@ impl Sidebar {
             }
 
             let label = group_key.display_name(&path_detail_map);
+
+            // Before the counts below and the rule that clears the active thread's indicator.
+            if !restored_notified_threads.is_empty() {
+                for thread_id in stored_group_thread_ids(
+                    group_key,
+                    group_workspaces,
+                    &linked_worktree_path_lists,
+                    cx,
+                ) {
+                    if restored_notified_threads.remove(&thread_id) {
+                        notified_threads.insert(thread_id);
+                    }
+                }
+            }
 
             let is_collapsed = self.is_group_collapsed(group_key, cx);
             let should_load_threads = !is_collapsed || !query.is_empty();
@@ -2738,26 +2811,12 @@ impl Sidebar {
                 // query the store for thread IDs to count notifications and
                 // to prevent the retain below from purging them.
                 if threads.is_empty() && !notified_threads.is_empty() {
-                    // The same folders the loaded path looks up, or legacy threads would be missed.
-                    let folder_path_lists = std::iter::once(group_key.path_list().clone())
-                        .chain(
-                            group_workspaces
-                                .iter()
-                                .map(|ws| workspace_path_list(ws, cx))
-                                .filter(|path_list| !path_list.paths().is_empty()),
-                        )
-                        .chain(linked_worktree_path_lists.iter().cloned())
-                        .collect::<Vec<_>>();
-                    let thread_store = ThreadMetadataStore::global(cx);
-                    let store = thread_store.read(cx);
-                    let group_thread_ids =
-                        store
-                            .entries_for_main_worktree_path(group_key.path_list(), group_host)
-                            .chain(folder_path_lists.iter().flat_map(|path_list| {
-                                store.entries_for_path(path_list, group_host)
-                            }))
-                            .map(|m| m.thread_id)
-                            .collect::<HashSet<_>>();
+                    let group_thread_ids = stored_group_thread_ids(
+                        group_key,
+                        group_workspaces,
+                        &linked_worktree_path_lists,
+                        cx,
+                    );
                     current_thread_ids.extend(group_thread_ids.iter());
                     if !should_load_threads {
                         project_status.finished += group_thread_ids
@@ -2800,6 +2859,17 @@ impl Sidebar {
 
         self.live_thread_statuses = new_live_statuses;
 
+        let thread_store = ThreadMetadataStore::global(cx).read(cx);
+        // Until the store has loaded, every thread looks missing.
+        if thread_store.is_loaded() {
+            restored_notified_threads.retain(|thread_id| {
+                thread_store
+                    .entry(*thread_id)
+                    .is_some_and(|thread| !thread.archived)
+            });
+        }
+        self.restored_notified_threads = restored_notified_threads;
+
         self.contents = SidebarContents {
             entries,
             notified_threads,
@@ -2807,6 +2877,14 @@ impl Sidebar {
             project_header_indices,
             has_open_projects,
         };
+    }
+
+    fn notified_threads_to_save(&self) -> HashSet<ThreadId> {
+        self.contents
+            .notified_threads
+            .union(&self.restored_notified_threads)
+            .copied()
+            .collect()
     }
 
     fn schedule_update_entries(&mut self, select_first_after_update: bool, cx: &mut Context<Self>) {
@@ -2840,6 +2918,7 @@ impl Sidebar {
         regroup_unused_legacy_delta_project_groups(&multi_workspace, cx);
 
         let had_notifications = self.has_notifications(cx);
+        let previously_saved_threads = self.notified_threads_to_save();
         let previous_shapes: Vec<EntryShape> =
             self.entry_shapes(multi_workspace.read(cx)).collect();
 
@@ -2851,6 +2930,10 @@ impl Sidebar {
         self.apply_list_state_diff(&previous_shapes, multi_workspace.read(cx));
 
         self.prefetch_worktree_default_branches(cx);
+
+        if previously_saved_threads != self.notified_threads_to_save() {
+            self.serialize(cx);
+        }
 
         if had_notifications != self.has_notifications(cx) {
             multi_workspace.update(cx, |_, cx| {
@@ -9019,6 +9102,22 @@ impl WorkspaceSidebar for Sidebar {
     }
 
     fn serialized_state(&self, _cx: &App) -> Option<String> {
+        // Sorted so that equal states serialize equally.
+        let mut collapsed_worktrees = self
+            .collapsed_worktrees
+            .iter()
+            .map(|key| SerializedWorktreeKey {
+                host: key.host.clone(),
+                folder_paths: key.folder_paths.serialize(),
+            })
+            .collect::<Vec<_>>();
+        collapsed_worktrees.sort_by_cached_key(|key| serde_json::to_string(key).ok());
+        let mut notified_threads = self
+            .notified_threads_to_save()
+            .into_iter()
+            .collect::<Vec<_>>();
+        notified_threads.sort_by_cached_key(|thread_id| thread_id.to_key_string());
+
         let serialized = SerializedSidebar {
             width: self.width_set_by_user.then(|| f32::from(self.width)),
             width_set_by_user: self.width_set_by_user,
@@ -9026,6 +9125,8 @@ impl WorkspaceSidebar for Sidebar {
                 SidebarView::ThreadList => SerializedSidebarView::ThreadList,
                 SidebarView::Archive(_) => SerializedSidebarView::History,
             },
+            collapsed_worktrees,
+            notified_threads,
         };
         serde_json::to_string(&serialized).ok()
     }
@@ -9050,6 +9151,19 @@ impl WorkspaceSidebar for Sidebar {
                     this.show_archive(window, cx);
                 });
             }
+            self.collapsed_worktrees
+                .extend(
+                    serialized
+                        .collapsed_worktrees
+                        .into_iter()
+                        .map(|key| WorktreeKey {
+                            host: key.host,
+                            folder_paths: PathList::deserialize(&key.folder_paths),
+                        }),
+                );
+            self.restored_notified_threads
+                .extend(serialized.notified_threads);
+            self.schedule_update_entries(false, cx);
         }
         cx.notify();
     }
