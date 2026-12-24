@@ -85,16 +85,36 @@
   }
 
   * { box-sizing: border-box; }
-  html { -webkit-text-size-adjust: 100%; background: var(--background); }
+  html { --app-height: 100dvh; height: 100%; overflow: hidden; overscroll-behavior: none; -webkit-text-size-adjust: 100%; background: var(--background); }
+  /* The page itself never scrolls: the body is a fixed frame as tall as the visible area, and only
+     the `.scroll` element inside the current view moves. */
   body {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: var(--app-height);
     margin: 0;
-    min-height: 100dvh;
+    overflow: hidden;
     background: var(--background);
     color: var(--text);
     font: 16px/1.45 var(--font);
     -webkit-font-smoothing: antialiased;
     -webkit-tap-highlight-color: transparent;
   }
+  @media (prefers-reduced-motion: no-preference) {
+    body { transition: height 250ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+  }
+  body > section { display: flex; flex-direction: column; height: 100%; }
+  .scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+  }
+  .scroll::-webkit-scrollbar { display: none; }
   .hidden { display: none !important; }
   button, input, textarea, select { font: inherit; color: inherit; }
   button {
@@ -132,13 +152,9 @@
 
   /* ---- Header ---- */
   header {
-    position: sticky;
-    top: 0;
-    z-index: 2;
+    flex: none;
     padding: calc(env(safe-area-inset-top) + 8px) 16px 10px;
-    background: color-mix(in srgb, var(--background) 86%, transparent);
-    -webkit-backdrop-filter: saturate(1.6) blur(16px);
-    backdrop-filter: saturate(1.6) blur(16px);
+    touch-action: none;
   }
   header h1 { margin: 0; letter-spacing: -0.02em; }
   #list-view header h1, #pair-view header h1 { font-size: 30px; font-weight: 700; line-height: 1.15; }
@@ -220,6 +236,7 @@
 
   /* ---- Pairing ---- */
   #pair-view main {
+    width: 100%;
     max-width: 440px;
     margin: 0 auto;
     padding: 12px 24px calc(env(safe-area-inset-bottom) + 24px);
@@ -336,9 +353,11 @@
   }
 
   /* ---- Conversation ---- */
-  #conversation-view { display: flex; flex-direction: column; min-height: 100dvh; }
-  /* Like a chat: a short conversation sits just above the composer. */
-  #entries { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; padding: 14px 14px 16px; }
+  #entries { display: flex; flex-direction: column; padding: 14px 14px 32px; }
+  #entries > * { flex: none; }
+  /* Like a chat: a short conversation sits just above the composer. `justify-content: flex-end`
+     would make the top of a long one unreachable. */
+  #entries::before { content: ""; margin-top: auto; }
   #entry-list { display: flex; flex-direction: column; gap: 8px; }
   .entry { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 16px; line-height: 1.45; }
   .entry.user {
@@ -591,13 +610,13 @@
 
   /* ---- Dock: requests from the agent and the composer stay at the bottom ---- */
   .dock {
-    position: sticky;
-    bottom: 0;
-    z-index: 2;
+    position: relative;
+    flex: none;
+    margin-top: -16px;
     padding: 0 10px calc(env(safe-area-inset-bottom) + 8px);
     background: linear-gradient(to bottom, transparent, var(--background) 22px);
   }
-  .dock:has(textarea:focus) { padding-bottom: 8px; }
+  .keyboard-open .dock { padding-bottom: 8px; }
   .sheet {
     margin: 0 2px 10px;
     padding: 14px 16px 16px;
@@ -639,7 +658,8 @@
   }
 
   #permission .sheet-title { color: var(--warning); }
-  #permission .question { font: 15px/1.5 var(--mono); overflow-wrap: anywhere; }
+  /* A long command scrolls here, so the buttons below it always stay on screen. */
+  #permission .question { max-height: calc(var(--app-height) * 0.35); overflow-y: auto; overscroll-behavior: contain; font: 15px/1.5 var(--mono); overflow-wrap: anywhere; }
   /* A request that appears under a moving finger must not be approved by that same tap. */
   #allow-button { animation: arm 700ms; }
   @keyframes arm { 0%, 99% { pointer-events: none; } }
@@ -667,8 +687,7 @@
     mask: var(--icon-warn) center / contain no-repeat;
   }
 
-  #input-request { max-height: calc(100svh - env(safe-area-inset-top) - 170px); overflow-y: auto; overscroll-behavior: contain; }
-  #input-request:focus-within { max-height: 45svh; }
+  #input-request { max-height: calc(var(--app-height) - env(safe-area-inset-top) - 170px); overflow-y: auto; overscroll-behavior: contain; }
   #input-request .buttons {
     position: sticky;
     bottom: -16px;
@@ -775,7 +794,7 @@
   footer textarea {
     flex: 1;
     min-height: 44px;
-    max-height: 40vh;
+    max-height: calc(var(--app-height) * 0.4);
     padding: 9px 0;
     border: none;
     border-radius: 0;
@@ -803,7 +822,7 @@
 
 <section id="pair-view" class="hidden">
   <header><h1>Abbina a Zed</h1></header>
-  <main>
+  <div class="scroll"><main>
     <p class="hint">In Zed apri la palette dei comandi ed esegui <b>remote control: pair device</b>. Inserisci qui il codice di 6 cifre che compare.</p>
     <label for="pair-code">Codice</label>
     <input id="pair-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="······">
@@ -811,17 +830,19 @@
     <input id="pair-name" value="iPhone" maxlength="40">
     <div id="pair-error"></div>
     <button id="pair-button" class="primary">Abbina</button>
-  </main>
+  </main></div>
 </section>
 
 <section id="list-view" class="hidden">
   <header><h1>Conversazioni</h1></header>
   <div id="list-banner" class="banner hidden"></div>
+  <div class="scroll">
   <div id="notify-row" class="hidden">
     <div id="notify-text"></div>
     <button id="notify-button" class="hidden"></button>
   </div>
   <main id="list"></main>
+  </div>
 </section>
 
 <section id="conversation-view" class="hidden">
@@ -831,7 +852,7 @@
     <span id="conversation-status" class="status"></span>
     <div id="conversation-banner" class="banner hidden"></div>
   </header>
-  <div id="entries">
+  <div id="entries" class="scroll">
     <button id="load-older" class="hidden">Carica messaggi precedenti</button>
     <div id="entry-list"></div>
   </div>
@@ -906,6 +927,7 @@ const state = {
   summary: null,
   expandedGroups: new Set(),
   renderedInputId: null,
+  entriesHeight: 0,
   loopGeneration: 0,
 };
 
@@ -1107,11 +1129,12 @@ async function loadOlder() {
   const button = elements("load-older");
   button.disabled = true;
   try {
-    const before = document.documentElement.scrollHeight;
+    const entries = elements("entries");
+    const distanceFromBottom = entries.scrollHeight - entries.scrollTop;
     const data = await request("GET", conversationPath() + "?before=" + lowest);
     for (const item of data.entries) state.entries.set(item.index, item.entry);
     renderConversation();
-    window.scrollBy(0, document.documentElement.scrollHeight - before);
+    entries.scrollTop = entries.scrollHeight - distanceFromBottom;
   } catch (error) {
     elements("composer-error").textContent = error.message;
   } finally {
@@ -1120,11 +1143,15 @@ async function loadOlder() {
 }
 
 function isNearBottom() {
-  return window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 80;
+  const entries = elements("entries");
+  // While the area is shrinking, judge by the height it had before: the reader has not moved.
+  const height = Math.max(entries.clientHeight, state.entriesHeight);
+  return entries.scrollTop + height >= entries.scrollHeight - 80;
 }
 
 function scrollToBottom() {
-  window.scrollTo(0, document.documentElement.scrollHeight);
+  const entries = elements("entries");
+  entries.scrollTop = entries.scrollHeight;
 }
 
 function groupLabel(run) {
@@ -1667,7 +1694,8 @@ async function resolvePermission(allow) {
 
 async function sendMessage() {
   const composer = elements("composer");
-  const text = composer.value.trim();
+  const sentValue = composer.value;
+  const text = sentValue.trim();
   if (!text) return;
   const button = elements("send-button");
   button.disabled = true;
@@ -1678,7 +1706,8 @@ async function sendMessage() {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       await request("POST", conversationPath() + "/message", { request_id: requestId, text });
-      composer.value = "";
+      // The keyboard stays open while sending: keep what was typed in the meantime.
+      composer.value = composer.value.startsWith(sentValue) ? composer.value.slice(sentValue.length) : composer.value;
       resizeComposer();
       button.disabled = false;
       return;
@@ -1707,6 +1736,52 @@ function resizeComposer() {
   const composer = elements("composer");
   composer.style.height = "auto";
   composer.style.height = composer.scrollHeight + "px";
+}
+
+// ---- Frame and keyboard ----
+
+// iOS lays the keyboard over the page without resizing it; only the visual viewport shrinks, and
+// it may also be panned to reveal the focused field. The body follows both, so the composer always
+// sits right above the keyboard.
+function fitToVisibleArea() {
+  const viewport = window.visualViewport;
+  if (!viewport || viewport.scale > 1.01) return;
+  const root = document.documentElement;
+  // Smaller differences come from browser toolbars, which 100dvh already follows.
+  const keyboardOpen = root.clientHeight - viewport.height > 120;
+  root.classList.toggle("keyboard-open", keyboardOpen);
+  if (keyboardOpen) {
+    root.style.setProperty("--app-height", viewport.height + "px");
+    if (window.scrollY !== 0) window.scrollTo(0, 0);
+  } else {
+    root.style.removeProperty("--app-height");
+  }
+  document.body.style.transform = keyboardOpen && viewport.offsetTop > 0 ? `translateY(${viewport.offsetTop}px)` : "";
+}
+
+// The entries area changes height with the keyboard, the composer and the request cards. If the
+// last message was visible before the change, it stays visible.
+function keepBottomWhileResizing() {
+  const entries = elements("entries");
+  new ResizeObserver(() => {
+    const stickToBottom = isNearBottom();
+    state.entriesHeight = entries.clientHeight;
+    if (stickToBottom) scrollToBottom();
+  }).observe(entries);
+}
+
+// With the keyboard open, a normal tap first takes the focus from the field: the keyboard closes,
+// the button moves and the click is lost. Acting on `touchend` and cancelling it keeps the focus.
+function onTap(button, action) {
+  button.addEventListener("touchend", (event) => {
+    if (!event.cancelable) return;
+    event.preventDefault();
+    const touch = event.changedTouches[0];
+    const releasedOn = document.elementFromPoint(touch.clientX, touch.clientY);
+    if (!button.disabled && button.contains(releasedOn)) action();
+  });
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+  button.addEventListener("click", action);
 }
 
 // ---- Notifications ----
@@ -1894,16 +1969,21 @@ elements("back-button").addEventListener("click", () => { location.hash = ""; })
 elements("load-older").addEventListener("click", loadOlder);
 elements("allow-button").addEventListener("click", () => resolvePermission(true));
 elements("reject-button").addEventListener("click", () => resolvePermission(false));
-elements("send-button").addEventListener("click", sendMessage);
-elements("stop-button").addEventListener("click", stop);
+onTap(elements("send-button"), sendMessage);
+onTap(elements("stop-button"), stop);
 elements("input-form").addEventListener("submit", (event) => event.preventDefault());
-elements("input-submit-button").addEventListener("click", () => answerInput("submit"));
-elements("input-decline-button").addEventListener("click", () => answerInput("decline"));
+onTap(elements("input-submit-button"), () => answerInput("submit"));
+onTap(elements("input-decline-button"), () => answerInput("decline"));
 elements("composer").addEventListener("input", resizeComposer);
 elements("notify-button").addEventListener("click", () => {
   if (notifications.subscribed) disableNotifications();
   else enableNotifications();
 });
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", fitToVisibleArea);
+  window.visualViewport.addEventListener("scroll", fitToVisibleArea);
+}
+keepBottomWhileResizing();
 window.addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) state.loopGeneration += 1;

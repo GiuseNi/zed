@@ -3,7 +3,7 @@
 ## Dials
 
 - Variance 3: one column, predictable layout.
-- Motion 3: only the button press and the rise of a request card; both stop under `prefers-reduced-motion`.
+- Motion 3: only the button press, the rise of a request card and the frame following the keyboard; all stop under `prefers-reduced-motion`.
 - Density 5: chat bubbles with room to breathe; tool calls are compact.
 
 ## Atmosphere
@@ -50,13 +50,15 @@ Sizes: 30/700 screen titles, 16–17 body and fields (17 keeps iOS from zooming 
 
 - Buttons are pills at least 44px tall and press to `scale(0.97)`.
 - Permission card: neutral Rifiuta, accent Consenti, 14px apart. Consenti ignores taps for its first 0.7s, so a card that appears under a moving finger cannot be approved by that tap. When the request has suspicious characters the warning is red and Consenti is hidden.
-- Answer card (`#input-request`): the same card; choices are bordered rows with custom radios and checkboxes, labels sit above fields and errors below them. Rifiuta and Invia stay pinned at the bottom of the card while its content scrolls; with the keyboard open the card shrinks.
+- Answer card (`#input-request`): the same card; choices are bordered rows with custom radios and checkboxes, labels sit above fields and errors below them. Rifiuta and Invia stay pinned at the bottom of the card while its content scrolls; with the keyboard open the card shrinks with the frame.
 - Loading shows placeholder bubbles; the empty list shows an icon tile and one sentence.
 
 ## Layout
 
-Single column, 100dvh. The conversation is anchored above the composer like a chat. The "Zed non raggiungibile" banner lives inside the sticky header. Requests from the agent and the composer share a sticky dock at the bottom, which drops the safe-area padding while the keyboard is open.
+Single column. The page never scrolls: the body is a fixed frame as tall as the visible area (`--app-height`: 100dvh, or the visual viewport while the keyboard is open), and only the `.scroll` element of the current view moves, without a scrollbar. The header and the dock sit outside it. The "Zed non raggiungibile" banner lives in the header.
+
+The conversation is anchored above the composer like a chat, and stays at the bottom when the frame changes height. Requests from the agent and the composer share the dock at the bottom, which drops the safe-area padding while the keyboard is open. Sending keeps the keyboard open.
 
 ## Banned
 
-Inter, pure black, purple or neon accents, more than one accent colour, generic spinners, motion other than transform and opacity, emoji as icons.
+Inter, pure black, purple or neon accents, more than one accent colour, generic spinners, motion other than transform and opacity (except the frame height, which follows the keyboard), emoji as icons.
