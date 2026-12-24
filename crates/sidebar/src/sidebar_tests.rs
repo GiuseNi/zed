@@ -19180,10 +19180,9 @@ struct WorktreeStatusTest {
     alfa_panel: Entity<AgentPanel>,
 }
 
-/// Opens `/project`, which stays active, and `/wt/alfa`, each with an agent panel.
-async fn init_worktree_status_test(
+async fn init_worktree_agent_sidebar_test(
     cx: &mut TestAppContext,
-) -> (WorktreeStatusTest, &mut gpui::VisualTestContext) {
+) -> (Arc<FakeFs>, Entity<Sidebar>, &mut gpui::VisualTestContext) {
     use_unique_metadata_databases(cx);
     agent_ui::test_support::init_test(cx);
     cx.update(|cx| {
@@ -19191,7 +19190,14 @@ async fn init_worktree_status_test(
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
     });
-    let (fs, sidebar, cx) = setup_worktree_sidebar(cx).await;
+    setup_worktree_sidebar(cx).await
+}
+
+/// Opens `/project`, which stays active, and `/wt/alfa`, each with an agent panel.
+async fn init_worktree_status_test(
+    cx: &mut TestAppContext,
+) -> (WorktreeStatusTest, &mut gpui::VisualTestContext) {
+    let (fs, sidebar, cx) = init_worktree_agent_sidebar_test(cx).await;
 
     let multi_workspace = sidebar.read_with(cx, |sidebar, _| {
         sidebar
@@ -19268,20 +19274,53 @@ fn worktree_row(
         .find(|row| row.contains(&needle))
 }
 
-fn toggle_test_worktree(sidebar: &Entity<Sidebar>, label: &str, cx: &mut gpui::VisualTestContext) {
-    let key = sidebar.read_with(cx, |sidebar, _| {
+fn test_worktree_header(
+    sidebar: &Entity<Sidebar>,
+    label: &str,
+    cx: &mut gpui::VisualTestContext,
+) -> (usize, WorktreeHeader) {
+    sidebar.read_with(cx, |sidebar, _| {
         sidebar
             .contents
             .entries
             .iter()
-            .find_map(|entry| match entry {
+            .enumerate()
+            .find_map(|(ix, entry)| match entry {
                 ListEntry::WorktreeHeader(header) if header.label.as_ref() == label => {
-                    Some(header.key.clone())
+                    Some((ix, header.clone()))
                 }
                 _ => None,
             })
             .expect("worktree should have a header")
-    });
+    })
+}
+
+fn confirm_on_test_worktree(
+    sidebar: &Entity<Sidebar>,
+    label: &str,
+    cx: &mut gpui::VisualTestContext,
+) {
+    focus_sidebar(sidebar, cx);
+    let (ix, _) = test_worktree_header(sidebar, label, cx);
+    sidebar.update(cx, |sidebar, _| sidebar.selection = Some(ix));
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+}
+
+fn active_workspace_paths(
+    sidebar: &Entity<Sidebar>,
+    cx: &mut gpui::VisualTestContext,
+) -> Option<PathList> {
+    sidebar.read_with(cx, |sidebar, cx| {
+        sidebar
+            .active_workspace(cx)
+            .map(|workspace| workspace_path_list(&workspace, cx))
+    })
+}
+
+fn toggle_test_worktree(sidebar: &Entity<Sidebar>, label: &str, cx: &mut gpui::VisualTestContext) {
+    let (_, header) = test_worktree_header(sidebar, label, cx);
+    let key = header.key;
     sidebar.update(cx, |sidebar, cx| sidebar.toggle_worktree_collapse(&key, cx));
     cx.run_until_parked();
 }
@@ -19540,4 +19579,155 @@ async fn test_collapsed_project_keeps_linked_worktree_notification(cx: &mut Test
         worktree_row(&sidebar, "alfa", cx).as_deref(),
         Some("  v alfa | alfa | 1 | finished=1")
     );
+}
+
+#[gpui::test]
+async fn test_create_thread_in_open_worktree(cx: &mut TestAppContext) {
+    let (test, cx) = init_worktree_status_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    toggle_test_worktree(&test.sidebar, "alfa", cx);
+    assert_eq!(
+        worktree_row(&test.sidebar, "alfa", cx).as_deref(),
+        Some("  > alfa | alfa | 1")
+    );
+
+    let (_, header) = test_worktree_header(&test.sidebar, "alfa", cx);
+    test.sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_entry_in_worktree(&header.key, &header.project_key, window, cx);
+    });
+    cx.run_until_parked();
+
+    test.multi_workspace.read_with(cx, |multi_workspace, _| {
+        assert_eq!(multi_workspace.workspace(), &test.alfa_workspace);
+    });
+    let draft_id = test
+        .alfa_panel
+        .read_with(cx, |panel, cx| panel.active_thread_id(cx));
+    test.sidebar.read_with(cx, |sidebar, _| {
+        assert!(!sidebar.is_worktree_collapsed(&header.key));
+        assert!(
+            matches!(
+                &sidebar.active_entry,
+                Some(ActiveEntry::Thread { thread_id, workspace, .. })
+                    if Some(*thread_id) == draft_id && *workspace == test.alfa_workspace
+            ),
+            "unexpected active entry: {:?}",
+            sidebar.active_entry
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_confirm_on_empty_worktree_opens_it(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_agent_sidebar_test(cx).await;
+    // Stands in for the app, which gives every new workspace its agent panel.
+    let _subscription = cx.update(|_, cx| {
+        cx.observe_new(|workspace: &mut Workspace, window, cx| {
+            if let Some(window) = window {
+                let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+                workspace.add_panel(panel, window, cx);
+            }
+        })
+    });
+
+    confirm_on_test_worktree(&sidebar, "alfa", cx);
+
+    assert_eq!(
+        active_workspace_paths(&sidebar, cx),
+        Some(PathList::new(&[PathBuf::from("/wt/alfa")]))
+    );
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert!(
+            matches!(
+                &sidebar.active_entry,
+                Some(ActiveEntry::Thread { workspace, .. })
+                    if Some(workspace) == sidebar.active_workspace(cx).as_ref()
+            ),
+            "unexpected active entry: {:?}",
+            sidebar.active_entry
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_create_thread_in_missing_worktree_shows_error(cx: &mut TestAppContext) {
+    let (fs, sidebar, cx) = init_worktree_agent_sidebar_test(cx).await;
+    let main_workspace = sidebar
+        .read_with(cx, |sidebar, cx| sidebar.active_workspace(cx))
+        .expect("there should be an active workspace");
+    let main_panel = add_agent_panel(&main_workspace, cx);
+    // Only the checkout goes: git keeps listing the worktree, as after deleting it by hand.
+    fs.remove_dir(
+        Path::new("/wt/alfa"),
+        fs::RemoveOptions {
+            recursive: true,
+            ignore_if_not_exists: false,
+        },
+    )
+    .await
+    .expect("the worktree folder should be removed");
+    cx.run_until_parked();
+
+    let toast_count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _subscription = cx.update(|_, cx| {
+        let toast_count = toast_count.clone();
+        cx.observe_new(move |_: &mut StatusToast, _, _| toast_count.set(toast_count.get() + 1))
+    });
+    let draft_before = main_panel.read_with(cx, |panel, cx| panel.active_thread_id(cx));
+
+    confirm_on_test_worktree(&sidebar, "alfa", cx);
+
+    assert_eq!(toast_count.get(), 1);
+    assert_eq!(
+        active_workspace_paths(&sidebar, cx),
+        Some(PathList::new(&[PathBuf::from("/project")]))
+    );
+    assert_eq!(
+        main_panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
+        draft_before
+    );
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec![
+            "v [project]",
+            "  - Cartella principale | main | 0",
+            "  - alfa | alfa | 0",
+            "  - beta | nessun branch | 0",
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_confirm_on_worktree_with_threads_toggles_it(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_agent_sidebar_test(cx).await;
+    let main_workspace = sidebar
+        .read_with(cx, |sidebar, cx| sidebar.active_workspace(cx))
+        .expect("there should be an active workspace");
+    add_agent_panel(&main_workspace, cx);
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+
+    confirm_on_test_worktree(&sidebar, "alfa", cx);
+    assert_eq!(
+        worktree_row(&sidebar, "alfa", cx).as_deref(),
+        Some("  > alfa | alfa | 1")
+    );
+
+    confirm_on_test_worktree(&sidebar, "alfa", cx);
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        WORKTREE_TEST_ROWS.to_vec()
+    );
+    assert_eq!(
+        active_workspace_paths(&sidebar, cx),
+        Some(PathList::new(&[PathBuf::from("/project")]))
+    );
+    sidebar.read_with(cx, |sidebar, cx| {
+        let multi_workspace = sidebar
+            .multi_workspace
+            .upgrade()
+            .expect("multi workspace should be alive");
+        assert_eq!(multi_workspace.read(cx).workspaces().count(), 1);
+    });
 }

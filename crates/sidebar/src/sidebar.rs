@@ -30,10 +30,10 @@ use feature_flags::{
     AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
 };
 use gpui::{
-    Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
-    FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task,
-    TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle, linear_color_stop,
-    linear_gradient, list, prelude::*, px,
+    Action as _, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Decorations,
+    DismissEvent, Entity, EntityId, FocusHandle, Focusable, KeyContext, ListState, Modifiers,
+    Pixels, Render, SharedString, Task, TaskExt, WeakEntity, Window, WindowBackgroundAppearance,
+    WindowHandle, linear_color_stop, linear_gradient, list, prelude::*, px,
 };
 use itertools::Itertools;
 use language_model::LanguageModelRegistry;
@@ -1165,6 +1165,67 @@ fn connect_remote(
     remote_connection::connect_with_modal(&modal_workspace, connection_options, window, cx)
 }
 
+/// Opens a workspace on the worktree's folders. Returns `None` when they no longer exist.
+async fn open_worktree_workspace(
+    sidebar: &WeakEntity<Sidebar>,
+    key: &WorktreeKey,
+    project_key: ProjectGroupKey,
+    fs: Arc<dyn fs::Fs>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<Option<Entity<Workspace>>> {
+    // `find_or_create_workspace` silently opens the main folder instead of a missing one, and a
+    // thread created there would edit the wrong branch.
+    if key.host.is_none() {
+        for path in key.folder_paths.paths() {
+            if fs.metadata(path).await?.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
+    let (open_task, modal_workspace) = sidebar.update_in(cx, |sidebar, window, cx| {
+        let multi_workspace = sidebar
+            .multi_workspace
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("la finestra è stata chiusa"))?;
+        let active_workspace = multi_workspace.read(cx).workspace().clone();
+        let modal_workspace = active_workspace.clone();
+        let open_task = multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.find_or_create_workspace(
+                key.folder_paths.clone(),
+                key.host.clone(),
+                Some(project_key),
+                |options, window, cx| connect_remote(active_workspace, options, window, cx),
+                None,
+                OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        });
+        anyhow::Ok((open_task, modal_workspace))
+    })??;
+
+    let result = open_task.await;
+    remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+    let workspace = result?;
+
+    // The same fallback can't be checked up front on a remote host.
+    let opened_paths =
+        workspace.read_with(cx, |workspace, cx| PathList::new(&workspace.root_paths(cx)));
+    if opened_paths != key.folder_paths {
+        return Ok(None);
+    }
+
+    // A new workspace has no agent panel until its panels have loaded.
+    let panels_task = workspace.update(cx, |workspace, _cx| workspace.take_panels_task());
+    if let Some(panels_task) = panels_task {
+        panels_task.await.log_err();
+    }
+
+    Ok(Some(workspace))
+}
+
 // Per-project-group cache of the remote default branch, used to populate the
 // "Create New Worktree" submenu without doing git I/O while the menu is open.
 enum DefaultBranchCache {
@@ -1245,6 +1306,7 @@ pub struct Sidebar {
     draft_kinds: HashMap<ThreadId, DraftKind>,
     view: SidebarView,
     restoring_tasks: HashMap<agent_ui::ThreadId, Task<()>>,
+    opening_worktrees: HashMap<WorktreeKey, Task<()>>,
     recent_projects_popover_handle: PopoverMenuHandle<SidebarRecentProjects>,
     project_header_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
     project_header_new_thread_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
@@ -1422,6 +1484,7 @@ impl Sidebar {
             draft_kinds: HashMap::new(),
             view: SidebarView::default(),
             restoring_tasks: HashMap::new(),
+            opening_worktrees: HashMap::new(),
             recent_projects_popover_handle: PopoverMenuHandle::default(),
             project_header_menu_handles: HashMap::new(),
             project_header_new_thread_menu_handles: HashMap::new(),
@@ -1487,6 +1550,97 @@ impl Sidebar {
         let is_collapsed = self.is_worktree_collapsed(key);
         self.set_worktree_expanded(key, is_collapsed, cx);
         self.update_entries(cx);
+    }
+
+    fn activate_worktree_header(
+        &mut self,
+        key: &WorktreeKey,
+        project_key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_empty_worktree(key) {
+            self.create_entry_in_worktree(key, project_key, window, cx);
+        } else {
+            self.toggle_worktree_collapse(key, cx);
+        }
+    }
+
+    fn worktree_name(&self, key: &WorktreeKey) -> SharedString {
+        self.contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::WorktreeHeader(header) if header.key == *key => {
+                    Some(header.label.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                key.folder_paths
+                    .ordered_paths()
+                    .filter_map(|path| path.file_name())
+                    .map(|name| name.to_string_lossy())
+                    .join(", ")
+                    .into()
+            })
+    }
+
+    fn create_entry_in_worktree(
+        &mut self,
+        key: &WorktreeKey,
+        project_key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.opening_worktrees.contains_key(key) {
+            return;
+        }
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+
+        let name = self.worktree_name(key);
+        self.set_group_expanded(project_key, true, cx);
+        self.set_worktree_expanded(key, true, cx);
+        self.selection = None;
+        self.update_entries(cx);
+
+        let open_workspace =
+            multi_workspace
+                .read(cx)
+                .workspace_for_paths(&key.folder_paths, key.host.as_ref(), cx);
+        if let Some(workspace) = open_workspace {
+            self.create_new_entry(&workspace, window, cx);
+            return;
+        }
+
+        let fs = <dyn fs::Fs>::global(cx);
+        let task = cx.spawn_in(window, {
+            let key = key.clone();
+            let project_key = project_key.clone();
+            async move |this, cx| {
+                let result = open_worktree_workspace(&this, &key, project_key, fs, cx).await;
+                this.update_in(cx, |this, window, cx| {
+                    this.opening_worktrees.remove(&key);
+                    let message = match result {
+                        Ok(Some(workspace)) => {
+                            this.create_new_entry(&workspace, window, cx);
+                            return;
+                        }
+                        Ok(None) => format!("La cartella del worktree «{name}» non esiste più."),
+                        Err(error) => {
+                            format!("Non riesco ad aprire il worktree «{name}»: {error:#}")
+                        }
+                    };
+                    if let Some(workspace) = this.active_workspace(cx) {
+                        Self::show_thread_title_toast(workspace, message, cx);
+                    }
+                })
+                .log_err();
+            }
+        });
+        self.opening_worktrees.insert(key.clone(), task);
     }
 
     fn is_active_workspace(&self, workspace: &Entity<Workspace>, cx: &App) -> bool {
@@ -2921,10 +3075,26 @@ impl Sidebar {
             IconName::ChevronDown
         };
         let key = header.key.clone();
+        let project_key = header.project_key.clone();
+        let group_name = SharedString::from(format!("worktree-header-group-{ix}"));
+        let new_thread_button = IconButton::new(("worktree-new-thread", ix), IconName::Plus)
+            .icon_size(IconSize::Small)
+            .tooltip(Tooltip::text(format!("Nuovo thread in {}", header.label)))
+            .when(!header.is_empty(), |this| {
+                this.visible_on_hover(&group_name)
+            })
+            .on_click(cx.listener({
+                let key = header.key.clone();
+                let project_key = header.project_key.clone();
+                move |this, _, window, cx| {
+                    this.create_entry_in_worktree(&key, &project_key, window, cx);
+                }
+            }));
         let color = cx.theme().colors();
 
         h_flex()
             .id(SharedString::from(format!("worktree-header-{ix}")))
+            .group(&group_name)
             .h(Tab::content_height(cx))
             .w_full()
             .pl_4()
@@ -2939,16 +3109,18 @@ impl Sidebar {
                     this.border_color(gpui::transparent_black())
                 }
             })
-            .when(can_collapse, |this| {
+            .when(can_collapse || header.is_empty(), |this| {
                 this.cursor_pointer()
                     .hover(|style| style.bg(color.ghost_element_hover))
-                    .child(
-                        div().flex_none().child(
-                            Icon::new(disclosure_icon)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        ),
-                    )
+            })
+            .when(can_collapse, |this| {
+                this.child(
+                    div().flex_none().child(
+                        Icon::new(disclosure_icon)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    ),
+                )
             })
             .child(
                 div().min_w_0().child(
@@ -2985,9 +3157,15 @@ impl Sidebar {
                     )
                 },
             ))
+            .child(div().flex_none().child(new_thread_button).on_mouse_down(
+                gpui::MouseButton::Left,
+                |_, _, cx| {
+                    cx.stop_propagation();
+                },
+            ))
             .tooltip(Tooltip::text(header.tooltip.clone()))
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                this.toggle_worktree_collapse(&key, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate_worktree_header(&key, &project_key, window, cx);
             }))
             .into_any_element()
     }
@@ -4400,7 +4578,8 @@ impl Sidebar {
             }
             ListEntry::WorktreeHeader(header) => {
                 let key = header.key.clone();
-                self.toggle_worktree_collapse(&key, cx);
+                let project_key = header.project_key.clone();
+                self.activate_worktree_header(&key, &project_key, window, cx);
             }
             ListEntry::Thread(thread) => {
                 let metadata = thread.metadata.clone();
@@ -4542,7 +4721,11 @@ impl Sidebar {
             .detach_and_log_err(cx);
     }
 
-    fn show_thread_title_toast(workspace: Entity<Workspace>, message: &'static str, cx: &mut App) {
+    fn show_thread_title_toast(
+        workspace: Entity<Workspace>,
+        message: impl Into<SharedString>,
+        cx: &mut App,
+    ) {
         workspace.update(cx, |workspace, cx| {
             let toast = StatusToast::new(message, cx, |this, _cx| {
                 this.icon(
@@ -7579,7 +7762,9 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(key) = self.selected_group_key() {
+        if let Some((key, project_key)) = self.selected_worktree() {
+            self.create_entry_in_worktree(&key, &project_key, window, cx);
+        } else if let Some(key) = self.selected_group_key() {
             self.set_group_expanded(&key, true, cx);
             self.selection = None;
             if let Some(workspace) = self.workspace_for_group(&key, cx) {
@@ -7901,6 +8086,24 @@ impl Sidebar {
             }
             workspace.focus_panel::<AgentPanel>(window, cx);
         });
+    }
+
+    /// The worktree of the selected row, if its project lists worktrees.
+    fn selected_worktree(&self) -> Option<(WorktreeKey, ProjectGroupKey)> {
+        let ix = self.selection?;
+        self.contents
+            .entries
+            .get(..=ix)?
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader { .. } => Some(None),
+                ListEntry::WorktreeHeader(header) => {
+                    Some(Some((header.key.clone(), header.project_key.clone())))
+                }
+                ListEntry::Thread(_) | ListEntry::Terminal(_) => None,
+            })
+            .flatten()
     }
 
     fn selected_group_key(&self) -> Option<ProjectGroupKey> {
