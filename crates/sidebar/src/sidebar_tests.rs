@@ -19435,3 +19435,33 @@ async fn test_collapsed_project_sums_worktree_states(cx: &mut TestAppContext) {
         })
     );
 }
+
+#[gpui::test]
+async fn test_search_keeps_finished_indicator(cx: &mut TestAppContext) {
+    let (test, cx) = init_worktree_status_test(cx).await;
+    let main_connection = StubAgentConnection::new();
+    start_running_test_thread(&test.main_panel, &test.main_project, &main_connection, cx).await;
+    let connection = StubAgentConnection::new();
+    let session_id =
+        start_running_test_thread(&test.alfa_panel, &test.alfa_project, &connection, cx).await;
+    updated_entries(&test.sidebar, cx);
+    connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    updated_entries(&test.sidebar, cx);
+    assert_eq!(
+        worktree_row(&test.sidebar, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 1 | finished=1")
+    );
+
+    type_in_search(&test.sidebar, "zzz", cx);
+    updated_entries(&test.sidebar, cx);
+    updated_entries(&test.sidebar, cx);
+    assert_eq!(worktree_row(&test.sidebar, "alfa", cx), None);
+
+    type_in_search(&test.sidebar, "", cx);
+    updated_entries(&test.sidebar, cx);
+    assert_eq!(
+        worktree_row(&test.sidebar, "alfa", cx).as_deref(),
+        Some("  v alfa | alfa | 1 | finished=1")
+    );
+}

@@ -2414,6 +2414,10 @@ impl Sidebar {
                     .record(status, is_notified);
             }
 
+            // Registered before search filtering and collapsed worktrees hide rows, or the retain
+            // below would drop their notifications for good.
+            current_thread_ids.extend(threads.iter().map(|thread| thread.metadata.thread_id));
+
             // A collapsed project lists no rows, so it needs no grouping.
             let worktree_grouping = if should_load_threads {
                 let known_worktrees =
@@ -2533,7 +2537,6 @@ impl Sidebar {
                     matched_threads,
                     worktree_grouping,
                     &mut current_session_ids,
-                    &mut current_thread_ids,
                 );
             } else {
                 // When collapsed, threads aren't loaded into `threads`, so we
@@ -2576,7 +2579,6 @@ impl Sidebar {
                     threads,
                     worktree_grouping,
                     &mut current_session_ids,
-                    &mut current_thread_ids,
                 );
             }
         }
@@ -6556,7 +6558,6 @@ impl Sidebar {
         threads: Vec<Arc<ThreadEntry>>,
         worktree_grouping: Option<WorktreeGrouping>,
         current_session_ids: &mut HashSet<acp::SessionId>,
-        current_thread_ids: &mut HashSet<agent_ui::ThreadId>,
     ) {
         fn display_time(entry: &ListEntry) -> DateTime<Utc> {
             match entry {
@@ -6587,13 +6588,11 @@ impl Sidebar {
             .sorted_by_key(|right| std::cmp::Reverse(display_time(right)))
             .collect::<Vec<_>>();
 
-        // Rows hidden by a collapsed worktree count too, or their notifications would be dropped.
         for entry in &row_entries {
-            if let ListEntry::Thread(thread) = entry {
-                if let Some(session_id) = &thread.metadata.session_id {
-                    current_session_ids.insert(session_id.clone());
-                }
-                current_thread_ids.insert(thread.metadata.thread_id);
+            if let ListEntry::Thread(thread) = entry
+                && let Some(session_id) = &thread.metadata.session_id
+            {
+                current_session_ids.insert(session_id.clone());
             }
         }
 
