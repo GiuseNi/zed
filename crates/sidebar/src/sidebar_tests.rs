@@ -2478,20 +2478,112 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             thread("b-newest"),
         ];
 
-        let neighbor_session = |position: usize| match s.neighboring_activatable_entry(position) {
-            Some(ActivatableEntry::Thread { metadata, .. }) => metadata.session_id,
-            _ => None,
+        fn neighbor_session(sidebar: &Sidebar, position: usize) -> Option<acp::SessionId> {
+            match sidebar.neighboring_activatable_entry(position) {
+                Some(ActivatableEntry::Thread { metadata, .. }) => metadata.session_id,
+                _ => None,
+            }
+        }
+        let session = |name: &str| Some(acp::SessionId::new(Arc::from(name)));
+        let worktree_key = |path: &str| WorktreeKey {
+            host: None,
+            folder_paths: PathList::new(&[PathBuf::from(path)]),
+        };
+        let worktree = |path: &str, entry_count: usize| {
+            ListEntry::WorktreeHeader(WorktreeHeader {
+                key: worktree_key(path),
+                project_key: ProjectGroupKey::new(
+                    None,
+                    PathList::new(&[PathBuf::from("/project-a")]),
+                ),
+                label: path.to_string().into(),
+                label_highlights: Vec::new(),
+                branches: Vec::new(),
+                branch_highlights: Vec::new(),
+                tooltip: path.to_string().into(),
+                entry_count,
+                status: StatusCounts::default(),
+            })
         };
 
         assert_eq!(
-            neighbor_session(2),
-            Some(acp::SessionId::new(Arc::from("a-newest"))),
+            neighbor_session(s, 2),
+            session("a-newest"),
             "the neighbor should be the sibling in the same project, not the next project's thread"
         );
         assert_eq!(
-            neighbor_session(4),
-            Some(acp::SessionId::new(Arc::from("a-oldest"))),
+            neighbor_session(s, 4),
+            session("a-oldest"),
             "an empty project should fall back to another project"
+        );
+
+        s.contents.entries = vec![
+            header("/project-a"),
+            worktree("/a/main", 1),
+            thread("main"),
+            worktree("/a/middle", 2),
+            thread("middle-first"),
+            thread("middle-last"),
+            worktree("/a/next", 1),
+            thread("next"),
+        ];
+        assert_eq!(
+            neighbor_session(s, 5),
+            session("middle-first"),
+            "the same worktree comes before the rest of the project"
+        );
+
+        s.collapsed_worktrees.insert(worktree_key("/a/main"));
+        s.contents.entries = vec![
+            header("/project-a"),
+            worktree("/a/main", 3),
+            worktree("/a/alfa", 1),
+            thread("alfa"),
+            header("/project-b"),
+            thread("b"),
+        ];
+        assert_eq!(
+            neighbor_session(s, 3),
+            None,
+            "rows in a collapsed worktree keep the selection in their project"
+        );
+
+        s.contents.entries = vec![
+            header("/project-a"),
+            worktree("/a/main", 3),
+            worktree("/a/alfa", 1),
+            thread("alfa"),
+            worktree("/a/beta", 1),
+            thread("beta"),
+        ];
+        assert_eq!(neighbor_session(s, 3), session("beta"));
+
+        s.contents.entries = vec![
+            header("/project-a"),
+            worktree("/a/main", 0),
+            worktree("/a/alfa", 1),
+            thread("alfa"),
+            header("/project-b"),
+            thread("b"),
+        ];
+        assert_eq!(
+            neighbor_session(s, 3),
+            session("b"),
+            "an empty worktree hides no rows"
+        );
+
+        // A search lists the rows of a collapsed worktree.
+        s.contents.entries = vec![
+            header("/project-a"),
+            worktree("/a/main", 1),
+            thread("main"),
+            header("/project-b"),
+            thread("b"),
+        ];
+        assert_eq!(
+            neighbor_session(s, 2),
+            session("b"),
+            "the row's own worktree does not count"
         );
     });
 }
@@ -20150,4 +20242,109 @@ async fn test_search_shows_results_in_collapsed_worktree(cx: &mut TestAppContext
             "  > alfa | alfa | 1",
         ]
     );
+}
+
+#[gpui::test]
+async fn test_fold_all_during_search_keeps_collapsed_worktrees(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    toggle_test_worktree(&sidebar, "alfa", cx);
+    let collapsed = sidebar.read_with(cx, |sidebar, _| sidebar.collapsed_worktrees.clone());
+
+    type_in_search(&sidebar, "Alfa", cx);
+    // The search leaves a row selected, so the focus stays on the list.
+    focus_sidebar(&sidebar, cx);
+    cx.dispatch_action(editor::actions::FoldAll);
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.collapsed_worktrees, collapsed);
+    });
+    cx.dispatch_action(editor::actions::UnfoldAll);
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.collapsed_worktrees, collapsed);
+    });
+
+    type_in_search(&sidebar, "", cx);
+
+    assert_eq!(
+        worktree_rows_as_strings(&sidebar, cx),
+        vec![
+            "v [project]",
+            "  v Cartella principale | main | 1",
+            "    Main",
+            "  v beta | nessun branch | 1",
+            "    Beta",
+            "  > alfa | alfa | 1",
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_keyboard_folding_during_search_keeps_collapsed_worktrees(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    toggle_test_worktree(&sidebar, "alfa", cx);
+    let collapsed = sidebar.read_with(cx, |sidebar, _| sidebar.collapsed_worktrees.clone());
+
+    // "Alfa" finds a collapsed worktree, "Beta" an open one. Both list their header at index 1
+    // and their thread at index 2.
+    for query in ["Alfa", "Beta"] {
+        type_in_search(&sidebar, query, cx);
+        for ix in [1, 2] {
+            sidebar.update(cx, |sidebar, _| sidebar.selection = Some(ix));
+            focus_sidebar(&sidebar, cx);
+
+            cx.dispatch_action(SelectParent);
+            cx.run_until_parked();
+            cx.dispatch_action(editor::actions::ToggleFold);
+            cx.run_until_parked();
+            cx.dispatch_action(SelectChild);
+            cx.run_until_parked();
+
+            sidebar.read_with(cx, |sidebar, _| {
+                assert_eq!(sidebar.collapsed_worktrees, collapsed, "{query}, row {ix}");
+            });
+        }
+    }
+}
+
+#[gpui::test]
+async fn test_keyboard_toggle_fold_closes_only_the_worktree(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+    let alfa_collapsed = vec![
+        "v [project]",
+        "  v Cartella principale | main | 1",
+        "    Main",
+        "  v beta | nessun branch | 1",
+        "    Beta",
+        "  > alfa | alfa | 1",
+    ];
+
+    // The header of alfa, then the thread under it.
+    for ix in [5, 6] {
+        sidebar.update(cx, |sidebar, _| sidebar.selection = Some(ix));
+        focus_sidebar(&sidebar, cx);
+
+        cx.dispatch_action(editor::actions::ToggleFold);
+        cx.run_until_parked();
+
+        assert_eq!(worktree_rows_as_strings(&sidebar, cx), alfa_collapsed);
+        assert_eq!(
+            sidebar.read_with(cx, |sidebar, _| sidebar.selection),
+            Some(5)
+        );
+
+        cx.dispatch_action(editor::actions::ToggleFold);
+        cx.run_until_parked();
+
+        assert_eq!(
+            worktree_rows_as_strings(&sidebar, cx),
+            WORKTREE_TEST_ROWS.to_vec()
+        );
+    }
 }

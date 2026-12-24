@@ -5630,18 +5630,21 @@ impl Sidebar {
         let Some(multi_workspace) = self.multi_workspace.upgrade() else {
             return;
         };
-        // Closed projects don't load their threads, so open them all to learn which worktrees
-        // have rows.
-        multi_workspace.update(cx, |multi_workspace, _cx| {
-            multi_workspace.set_all_groups_expanded(true);
-        });
-        self.update_entries(cx);
-        self.collapsed_worktrees
-            .extend(self.contents.worktrees_with_rows.iter().cloned());
+        // A search shows rows regardless, so the worktrees are left as they are.
+        if !self.has_filter_query(cx) {
+            // Closed projects don't load their threads, so open them all to learn which worktrees
+            // have rows.
+            multi_workspace.update(cx, |multi_workspace, _cx| {
+                multi_workspace.set_all_groups_expanded(true);
+            });
+            self.update_entries(cx);
+            self.collapsed_worktrees
+                .extend(self.contents.worktrees_with_rows.iter().cloned());
+            self.serialize(cx);
+        }
         multi_workspace.update(cx, |multi_workspace, _cx| {
             multi_workspace.set_all_groups_expanded(false);
         });
-        self.serialize(cx);
         self.update_entries(cx);
     }
 
@@ -5656,8 +5659,10 @@ impl Sidebar {
                 mw.set_all_groups_expanded(true);
             });
         }
-        self.collapsed_worktrees.clear();
-        self.serialize(cx);
+        if !self.has_filter_query(cx) {
+            self.collapsed_worktrees.clear();
+            self.serialize(cx);
+        }
         self.update_entries(cx);
     }
 
@@ -5681,7 +5686,8 @@ impl Sidebar {
     /// Find the entry to select after the entry at `current_position` is
     /// removed: the nearest activatable entry in the same worktree section,
     /// below first, then above. Failing that, the same is tried in the project
-    /// section, and finally in the whole list.
+    /// section, and finally in the whole list, unless the project has other rows
+    /// in collapsed worktrees: then there is no neighbor.
     fn neighboring_activatable_entry(&self, current_position: usize) -> Option<ActivatableEntry> {
         let entries = &self.contents.entries;
         let section = |is_header: fn(&ListEntry) -> bool| -> Option<(usize, usize)> {
@@ -5705,24 +5711,39 @@ impl Sidebar {
         })?;
         let project_section = section(|entry| matches!(entry, ListEntry::ProjectHeader { .. }))?;
 
-        for (start, end) in [worktree_section, project_section, (0, entries.len())] {
-            let Some(before) = entries.get(start..current_position) else {
-                continue;
-            };
-            let Some(after) = entries.get(current_position + 1..end) else {
-                continue;
-            };
-
-            let Some(entry) = after
+        let nearest_in = |(start, end): (usize, usize)| -> Option<ActivatableEntry> {
+            let before = entries.get(start..current_position)?;
+            let after = entries.get(current_position + 1..end)?;
+            after
                 .iter()
                 .chain(before.iter().rev())
                 .find_map(ActivatableEntry::from_list_entry)
-            else {
-                continue;
-            };
+        };
+        if let Some(entry) = nearest_in(worktree_section).or_else(|| nearest_in(project_section)) {
             return Some(entry);
         }
-        None
+
+        // Leaving the project would be surprising while it still has rows, only hidden ones.
+        let own_header_position = worktree_section.0.checked_sub(1);
+        let (project_start, project_end) = project_section;
+        let has_collapsed_rows = entries
+            .iter()
+            .enumerate()
+            .take(project_end)
+            .skip(project_start)
+            .any(|(position, entry)| {
+                matches!(
+                    entry,
+                    ListEntry::WorktreeHeader(header)
+                        if Some(position) != own_header_position
+                            && !header.is_empty()
+                            && self.is_worktree_collapsed(&header.key)
+                )
+            });
+        if has_collapsed_rows {
+            return None;
+        }
+        nearest_in((0, entries.len()))
     }
 
     fn activate_entry(
