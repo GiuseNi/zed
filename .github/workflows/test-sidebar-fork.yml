@@ -1,0 +1,62 @@
+# Test e clippy della barra laterale su Windows, per non compilare in locale.
+name: test-sidebar-fork
+on:
+  push:
+    branches: [thread-per-worktree]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-sidebar-fork-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Il workspace sta su D: (poco spazio): il target va su C:.
+  CARGO_TARGET_DIR: C:\t
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: sidebar
+            filter: ""
+          - package: agent_ui
+            filter: thread_worktree_archive
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain da rust-toolchain.toml
+        shell: pwsh
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Test
+        shell: pwsh
+        run: cargo test --locked --no-fail-fast --lib -p ${{ matrix.package }} ${{ matrix.filter }}
+
+  clippy:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain da rust-toolchain.toml
+        shell: pwsh
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Clippy
+        shell: bash
+        run: ./script/clippy --keep-going --locked -p sidebar -p agent_ui -p ui
+      # Per ultimo, così un errore di formattazione non nasconde quelli di clippy.
+      - name: Formattazione
+        if: always()
+        shell: pwsh
+        run: cargo fmt -p sidebar -p agent_ui -p ui -- --check

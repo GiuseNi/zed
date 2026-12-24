@@ -1,4 +1,5 @@
 mod thread_switcher;
+mod worktree_groups;
 
 use acp_thread::ThreadStatus;
 use action_log::DiffStats;
@@ -23,16 +24,18 @@ use agent_ui::{
     ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
 };
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
+use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use editor::Editor;
 use feature_flags::{
     AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
 };
 use gpui::{
-    Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
-    FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task,
-    TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle, linear_color_stop,
-    linear_gradient, list, prelude::*, px,
+    Action as _, AnyElement, App, AsyncWindowContext, ClickEvent, Context, Decorations,
+    DismissEvent, Entity, EntityId, FocusHandle, Focusable, FontWeight, KeyContext, ListState,
+    Modifiers, Pixels, PromptLevel, Render, SharedString, Task, TaskExt, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowHandle, linear_color_stop, linear_gradient, list, prelude::*,
+    px,
 };
 use itertools::Itertools;
 use language_model::LanguageModelRegistry;
@@ -64,14 +67,15 @@ use ui::{
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 use util::ResultExt as _;
-use util::path_list::PathList;
-use util::paths::PathExt as _;
+use util::path_list::{PathList, SerializedPathList};
+use util::paths::{PathExt as _, PathStyle};
 use workspace::notifications::NotifyTaskExt as _;
 use workspace::{
     CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
     MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
-    ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar, SidebarSide, Toast,
-    ToggleWorkspaceSidebar, Workspace, notifications::NotificationId, sidebar_side_context_menu,
+    ProjectGroup, ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar,
+    SidebarSide, Toast, ToggleWorkspaceSidebar, Workspace, notifications::NotificationId,
+    sidebar_side_context_menu,
 };
 
 use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
@@ -81,6 +85,11 @@ use zed_actions::editor::{MoveDown, MoveUp};
 use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, OpenRecent};
 
 use zed_actions::agents_sidebar::{FocusSidebarFilter, ToggleThreadSwitcher};
+
+use crate::worktree_groups::{
+    StatusCounts, WorktreeBranch, WorktreeKey, WorktreeRows, bare_main_paths, group_by_worktree,
+    is_managed_worktree_path, known_worktrees,
+};
 
 use crate::thread_switcher::{
     ThreadSwitcher, ThreadSwitcherEntry, ThreadSwitcherEvent, ThreadSwitcherSelection,
@@ -135,6 +144,32 @@ struct SerializedSidebar {
     width_set_by_user: bool,
     #[serde(default)]
     active_view: SerializedSidebarView,
+    #[serde(default, deserialize_with = "deserialize_readable_items")]
+    collapsed_worktrees: Vec<SerializedWorktreeKey>,
+    #[serde(default, deserialize_with = "deserialize_readable_items")]
+    notified_threads: Vec<ThreadId>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SerializedWorktreeKey {
+    host: Option<RemoteConnectionOptions>,
+    folder_paths: SerializedPathList,
+}
+
+// An error here would discard the whole sidebar state, width included.
+fn deserialize_readable_items<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let items = serde_json::from_value::<Vec<serde_json::Value>>(value)
+        .log_err()
+        .unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<T>(item).log_err())
+        .collect())
 }
 
 #[derive(Debug, Default)]
@@ -391,14 +426,322 @@ enum ListEntry {
         key: ProjectGroupKey,
         label: SharedString,
         highlight_positions: Vec<usize>,
-        has_running_threads: bool,
-        waiting_thread_count: usize,
-        has_notifications: bool,
+        status: StatusCounts,
         is_active: bool,
         has_threads: bool,
     },
+    WorktreeHeader(WorktreeHeader),
     Thread(Arc<ThreadEntry>),
     Terminal(TerminalEntry),
+}
+
+const DETACHED_BRANCH_LABEL: &str = "nessun branch";
+/// Lines up the rows of a worktree with its name: the header's padding, disclosure icon and gap.
+const WORKTREE_ROW_INDENT: Rems = rems(0.5 + 0.875 + 0.25);
+const REMOVED_WORKTREE_LABEL: &str = "rimosso";
+const ARCHIVING_WORKTREE_LABEL: &str = "archiviazione…";
+const MAX_LISTED_IGNORED_PATHS: usize = 10;
+const BRANCH_SEPARATOR: &str = ", ";
+
+#[derive(Clone)]
+struct WorktreeHeader {
+    key: WorktreeKey,
+    project_key: ProjectGroupKey,
+    label: SharedString,
+    label_highlights: Vec<usize>,
+    /// One per folder of the worktree, without repetitions.
+    branches: Vec<WorktreeBranch>,
+    /// Positions within the text of `branch_label()`.
+    branch_highlights: Vec<usize>,
+    tooltip: SharedString,
+    entry_count: usize,
+    status: StatusCounts,
+    /// Git no longer has this worktree, only its threads are left.
+    is_removed: bool,
+}
+
+impl WorktreeHeader {
+    fn is_empty(&self) -> bool {
+        self.entry_count == 0
+    }
+
+    fn can_be_archived(&self) -> bool {
+        self.key.folder_paths != *self.project_key.path_list()
+            && self.key.folder_paths.paths().len() == 1
+            && !(self.is_removed && self.is_empty())
+    }
+
+    fn branch_label(&self) -> Option<SharedString> {
+        let names = self
+            .branches
+            .iter()
+            .filter_map(|branch| match branch {
+                WorktreeBranch::Named(name) => Some(name.as_ref()),
+                WorktreeBranch::Detached => Some(DETACHED_BRANCH_LABEL),
+                WorktreeBranch::Unknown => None,
+            })
+            .join(BRANCH_SEPARATOR);
+        (!names.is_empty()).then(|| names.into())
+    }
+
+    /// Highlights what matches the query in the label and in the branches, and tells whether the
+    /// label, a folder name or a branch matches.
+    fn highlight_matches(&mut self, query: &str) -> bool {
+        // The main folder has a fixed label, which short queries would match in every project.
+        let label_positions = (self.key.folder_paths != *self.project_key.path_list())
+            .then(|| fuzzy_match_positions(query, &self.label))
+            .flatten();
+        let folder_matched = self
+            .key
+            .folder_paths
+            .ordered_paths()
+            .filter_map(|path| path.file_name())
+            .any(|name| fuzzy_match_positions(query, &name.to_string_lossy()).is_some());
+
+        let mut branch_matched = false;
+        let mut offset = 0;
+        for branch in &self.branches {
+            let text_length = match branch {
+                WorktreeBranch::Named(name) => {
+                    if let Some(positions) = fuzzy_match_positions(query, name) {
+                        self.branch_highlights
+                            .extend(positions.into_iter().map(|position| offset + position));
+                        branch_matched = true;
+                    }
+                    name.len()
+                }
+                // A placeholder rather than a branch name, so it doesn't match.
+                WorktreeBranch::Detached => DETACHED_BRANCH_LABEL.len(),
+                WorktreeBranch::Unknown => continue,
+            };
+            offset += text_length + BRANCH_SEPARATOR.len();
+        }
+
+        let label_matched = label_positions.is_some();
+        self.label_highlights = label_positions.unwrap_or_default();
+        label_matched || folder_matched || branch_matched
+    }
+}
+
+/// The rows a search query leaves out, while worktrees still need to see all of them.
+struct SearchMatches<'a> {
+    query: &'a str,
+    project_matched: bool,
+    unmatched_threads: HashSet<ThreadId>,
+    unmatched_terminals: HashSet<TerminalId>,
+}
+
+impl SearchMatches<'_> {
+    fn matches_row(&self, entry: &ListEntry) -> bool {
+        match entry {
+            ListEntry::Thread(thread) => {
+                !self.unmatched_threads.contains(&thread.metadata.thread_id)
+            }
+            ListEntry::Terminal(terminal) => !self
+                .unmatched_terminals
+                .contains(&terminal.metadata.terminal_id),
+            ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => false,
+        }
+    }
+}
+
+struct WorktreeGrouping<'a> {
+    project_key: &'a ProjectGroupKey,
+    branch_by_path: &'a HashMap<PathBuf, WorktreeBranch>,
+    branch_names: &'a HashMap<PathBuf, SharedString>,
+    /// What each open workspace knows about its own folders, delta clones included.
+    open_worktree_paths: HashMap<PathList, WorktreePaths>,
+    /// Listed even without rows.
+    known_worktrees: Vec<PathList>,
+    removed_worktrees: &'a [ProjectGroupKey],
+    collapsed_worktrees: &'a HashSet<WorktreeKey>,
+    /// Covers every row, including those a search hides.
+    status_by_worktree: &'a HashMap<PathList, StatusCounts>,
+}
+
+impl WorktreeGrouping<'_> {
+    fn header(&self, group: &WorktreeRows<ListEntry>) -> WorktreeHeader {
+        let is_removed = self
+            .removed_worktrees
+            .iter()
+            .any(|removed| *removed.path_list() == group.folder_paths);
+        let label = if group.folder_paths == *self.project_key.path_list() {
+            SharedString::from("Cartella principale")
+        } else if is_removed && let Some(name) = self.removed_worktree_name(&group.folder_paths) {
+            name
+        } else {
+            let empty_worktree_info;
+            let worktrees = match group.rows.first() {
+                Some(ListEntry::Thread(thread)) => thread.worktrees.as_slice(),
+                Some(ListEntry::Terminal(terminal)) => terminal.worktrees.as_slice(),
+                Some(ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_)) | None => {
+                    empty_worktree_info = self.worktree_info(&group.folder_paths);
+                    empty_worktree_info.as_slice()
+                }
+            };
+            let mut names = worktrees
+                .iter()
+                .filter_map(|worktree| worktree.worktree_name.as_ref())
+                .unique()
+                .join(", ");
+            if names.is_empty() {
+                names = group
+                    .folder_paths
+                    .ordered_paths()
+                    .filter_map(|path| path.file_name())
+                    .map(|name| name.to_string_lossy())
+                    .join(", ");
+            }
+            names.into()
+        };
+
+        let mut branches = Vec::new();
+        for path in group.folder_paths.ordered_paths() {
+            let branch = self
+                .branch_by_path
+                .get(path)
+                .cloned()
+                .unwrap_or(WorktreeBranch::Unknown);
+            if !branches.contains(&branch) {
+                branches.push(branch);
+            }
+        }
+
+        let mut header = WorktreeHeader {
+            key: WorktreeKey {
+                host: self.project_key.host().cloned(),
+                folder_paths: group.folder_paths.clone(),
+            },
+            project_key: self.project_key.clone(),
+            label,
+            label_highlights: Vec::new(),
+            branches,
+            branch_highlights: Vec::new(),
+            tooltip: root_paths_tooltip(group.folder_paths.ordered_paths()),
+            entry_count: group.rows.len(),
+            status: self
+                .status_by_worktree
+                .get(&group.folder_paths)
+                .copied()
+                .unwrap_or_default(),
+            is_removed,
+        };
+        if is_removed {
+            header.tooltip = format!("Worktree rimosso\n{}", header.tooltip).into();
+        } else if let Some(branch_label) = header.branch_label() {
+            header.tooltip = format!("{branch_label}\n{}", header.tooltip).into();
+        }
+        header
+    }
+
+    /// The threads of a removed worktree no longer say which project it belonged to.
+    fn removed_worktree_name(&self, folder_paths: &PathList) -> Option<SharedString> {
+        let ([main_path], [folder_path]) =
+            (self.project_key.path_list().paths(), folder_paths.paths())
+        else {
+            return None;
+        };
+        project::linked_worktree_short_name(main_path, folder_path, PathStyle::local())
+    }
+
+    fn worktree_info(&self, folder_paths: &PathList) -> Vec<ThreadItemWorktreeInfo> {
+        if let Some(worktree_paths) = self.open_worktree_paths.get(folder_paths) {
+            return worktree_info_from_thread_paths(worktree_paths, self.branch_names);
+        }
+        // Linked worktrees that aren't open only come from single-folder projects.
+        let only_main_path = match self.project_key.path_list().paths() {
+            [main_path] => Some(main_path),
+            _ => None,
+        };
+        let mut worktree_paths = WorktreePaths::default();
+        for folder_path in folder_paths.ordered_paths() {
+            worktree_paths.add_path(only_main_path.unwrap_or(folder_path), folder_path);
+        }
+        worktree_info_from_thread_paths(&worktree_paths, self.branch_names)
+    }
+}
+
+fn render_status_indicators(id_prefix: &str, ix: usize, status: StatusCounts) -> impl IntoElement {
+    let indicator =
+        |state: &str, icon: AnyElement, count: Option<(usize, Color)>, tooltip: String| {
+            h_flex()
+                .id(SharedString::from(format!(
+                    "{id_prefix}{state}-indicator-{ix}"
+                )))
+                .flex_none()
+                .gap_0p5()
+                .child(icon)
+                .when_some(count, |this, (count, color)| {
+                    this.child(
+                        Label::new(count.to_string())
+                            .size(LabelSize::XSmall)
+                            .color(color),
+                    )
+                })
+                .tooltip(Tooltip::text(tooltip))
+        };
+    let describe = |count: usize, singular: &str, plural: &str| {
+        if count == 1 {
+            format!("1 {singular}")
+        } else {
+            format!("{count} {plural}")
+        }
+    };
+    let icon = |name: IconName, color: Color| Icon::new(name).size(IconSize::XSmall).color(color);
+
+    h_flex()
+        .flex_none()
+        .gap_1()
+        .when(status.waiting > 0, |this| {
+            this.child(indicator(
+                "waiting",
+                icon(IconName::Warning, Color::Warning).into_any_element(),
+                Some((status.waiting, Color::Warning)),
+                describe(
+                    status.waiting,
+                    "thread aspetta una tua risposta",
+                    "thread aspettano una tua risposta",
+                ),
+            ))
+        })
+        .when(status.errors > 0, |this| {
+            this.child(indicator(
+                "errors",
+                icon(IconName::XCircle, Color::Error).into_any_element(),
+                Some((status.errors, Color::Error)),
+                describe(
+                    status.errors,
+                    "thread con un errore",
+                    "thread con un errore",
+                ),
+            ))
+        })
+        .when(status.finished > 0, |this| {
+            this.child(indicator(
+                "finished",
+                icon(IconName::Circle, Color::Accent).into_any_element(),
+                Some((status.finished, Color::Accent)),
+                describe(
+                    status.finished,
+                    "thread finito da vedere",
+                    "thread finiti da vedere",
+                ),
+            ))
+        })
+        .when(status.running > 0, |this| {
+            this.child(indicator(
+                "running",
+                icon(IconName::LoadCircle, Color::Muted)
+                    .with_rotate_animation(2)
+                    .into_any_element(),
+                None,
+                describe(
+                    status.running,
+                    "thread in esecuzione",
+                    "thread in esecuzione",
+                ),
+            ))
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,7 +761,7 @@ impl RenameTarget {
                 Self::Terminal(terminal.metadata.terminal_id),
                 terminal.metadata.editable_title(),
             )),
-            ListEntry::ProjectHeader { .. } => None,
+            ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => None,
         }
     }
 }
@@ -444,7 +787,7 @@ impl ActivatableEntry {
                 metadata: terminal.metadata.clone(),
                 workspace: terminal.workspace.clone(),
             }),
-            ListEntry::ProjectHeader { .. } => None,
+            ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => None,
         }
     }
 }
@@ -454,7 +797,9 @@ impl ListEntry {
     fn session_id(&self) -> Option<&acp::SessionId> {
         match self {
             ListEntry::Thread(thread_entry) => thread_entry.metadata.session_id.as_ref(),
-            ListEntry::Terminal(_) | ListEntry::ProjectHeader { .. } => None,
+            ListEntry::Terminal(_)
+            | ListEntry::ProjectHeader { .. }
+            | ListEntry::WorktreeHeader(_) => None,
         }
     }
 
@@ -476,6 +821,7 @@ impl ListEntry {
                 .workspaces_for_project_group(key, cx)
                 .cloned()
                 .collect(),
+            ListEntry::WorktreeHeader(_) => Vec::new(),
         }
     }
 }
@@ -499,6 +845,26 @@ struct SidebarContents {
     notified_terminals: HashSet<TerminalId>,
     project_header_indices: Vec<usize>,
     has_open_projects: bool,
+    /// Worktrees listed under a header that have rows, including rows hidden from `entries`.
+    /// Projects that don't load their threads contribute none.
+    worktrees_with_rows: HashSet<WorktreeKey>,
+    /// Projects left behind by a removed worktree, with the project that lists their threads.
+    removed_worktrees: HashMap<ProjectGroupKey, ProjectGroupKey>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FolderRepository {
+    Unknown,
+    Missing,
+    /// Includes the main worktree, unless it is bare.
+    Listed(Vec<git::repository::Worktree>),
+}
+
+/// What git says about a project's folder, needed while no workspace has it open.
+struct FolderOnDisk {
+    repository: FolderRepository,
+    is_stale: bool,
+    _load: Task<()>,
 }
 
 /// Identity-and-layout key for a [`ListEntry`] used to preserve measured list items
@@ -514,6 +880,7 @@ enum EntryShape {
         // `!is_collapsed && !has_threads`).
         is_collapsed: bool,
     },
+    WorktreeHeader(WorktreeKey),
     Thread(ThreadId),
     Terminal(TerminalId),
 }
@@ -573,23 +940,238 @@ fn find_workspace_for_thread(
         .cloned()
 }
 
-fn linked_worktree_path_lists_for_workspaces(
+fn linked_worktrees_for_workspaces(
     workspaces: &[Entity<Workspace>],
     cx: &App,
-) -> Vec<PathList> {
-    let mut linked_worktree_paths = Vec::new();
+) -> Vec<git::repository::Worktree> {
+    let mut linked_worktrees = Vec::new();
     for workspace in workspaces {
         if workspace.read(cx).visible_worktrees(cx).count() != 1 {
             continue;
         }
         for snapshot in root_repository_snapshots(workspace, cx) {
-            linked_worktree_paths.extend(
-                snapshot.linked_worktrees().iter().map(|linked_worktree| {
-                    PathList::new(std::slice::from_ref(&linked_worktree.path))
-                }),
-            );
+            linked_worktrees.extend(snapshot.linked_worktrees().iter().cloned());
         }
     }
+    linked_worktrees
+}
+
+/// The folder of a local project made of a single one.
+fn local_project_folder(key: &ProjectGroupKey) -> Option<&PathBuf> {
+    match key.path_list().paths() {
+        [folder] if key.host().is_none() => Some(folder),
+        _ => None,
+    }
+}
+
+fn unarchived_threads_in_folder(
+    path: &Path,
+    host: Option<&RemoteConnectionOptions>,
+    cx: &App,
+) -> Vec<ThreadId> {
+    ThreadMetadataStore::global(cx)
+        .read(cx)
+        .entries()
+        .filter(|thread| {
+            !thread.archived
+                && !thread.is_draft()
+                && thread.matches_remote_connection(host)
+                && thread.references_folder_path(path)
+        })
+        .map(|thread| thread.thread_id)
+        .collect()
+}
+
+fn worktree_archive_details(plan: &thread_worktree_archive::RootPlan, cx: &App) -> String {
+    let branch = plan.branch_name.as_deref().unwrap_or(DETACHED_BRANCH_LABEL);
+    let thread_count =
+        unarchived_threads_in_folder(&plan.root_path, plan.remote_connection.as_ref(), cx).len();
+    let mut details = format!(
+        "Cartella: {}\nBranch: {branch}\nThread da archiviare: {thread_count}\n\n\
+         Le modifiche non ancora in un commit, compresi i file nuovi, vengono salvate in Git e la \
+         cartella viene rimossa. Per ripristinare tutto, riapri un suo thread dalla cronologia.",
+        plan.root_path.display()
+    );
+
+    let ignored_paths = plan
+        .affected_projects
+        .first()
+        .and_then(|affected| {
+            affected
+                .project
+                .read(cx)
+                .worktree_for_id(affected.worktree_id, cx)
+        })
+        .map(|worktree| ignored_paths(worktree.read(cx)))
+        .unwrap_or_default();
+    if !ignored_paths.is_empty() {
+        details.push_str("\n\nAndranno persi questi file ignorati da Git:");
+        for path in ignored_paths.iter().take(MAX_LISTED_IGNORED_PATHS) {
+            details.push_str(&format!("\n• {path}"));
+        }
+        if let Some(hidden_count @ 1..) = ignored_paths.len().checked_sub(MAX_LISTED_IGNORED_PATHS)
+        {
+            details.push_str(&format!("\n• e altri {hidden_count}"));
+        }
+    }
+    details
+}
+
+/// Leaves out what is inside a folder that is ignored itself.
+fn ignored_paths(worktree: &project::Worktree) -> Vec<String> {
+    let mut ignored_entries: Vec<&project::Entry> = Vec::new();
+    for entry in worktree.entries(true, 0) {
+        let is_listed = ignored_entries
+            .last()
+            .is_some_and(|ignored| entry.path.starts_with(&ignored.path));
+        if entry.is_ignored && !is_listed && entry.path.as_unix_str() != git::DOT_GIT {
+            ignored_entries.push(entry);
+        }
+    }
+    ignored_entries
+        .into_iter()
+        .map(|entry| {
+            let path = entry.path.as_unix_str();
+            if entry.is_dir() {
+                format!("{path}/")
+            } else {
+                path.to_string()
+            }
+        })
+        .collect()
+}
+
+async fn confirm_worktree_archive(
+    title: &str,
+    details: &str,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<bool> {
+    let answer = cx.update(|window, cx| {
+        window.prompt(
+            PromptLevel::Warning,
+            title,
+            Some(details),
+            &["Archivia", "Annulla"],
+            cx,
+        )
+    })?;
+    Ok(answer.await == Ok(0))
+}
+
+async fn read_folder_repository(
+    fs: Arc<dyn fs::Fs>,
+    folder: PathBuf,
+) -> anyhow::Result<FolderRepository> {
+    let dot_git_path = folder.join(git::DOT_GIT);
+    if fs.metadata(&dot_git_path).await?.is_none() {
+        return Ok(FolderRepository::Missing);
+    }
+    let git_binary_path = which::which("git").ok();
+    let repository = fs
+        .open_repo(&dot_git_path, git_binary_path.as_deref())
+        .with_context(|| format!("opening repository at {dot_git_path:?}"))?;
+    // Nobody has been asked to trust a folder that isn't open.
+    repository.set_trusted(false);
+    Ok(FolderRepository::Listed(repository.worktrees().await?))
+}
+
+fn known_worktree_paths(
+    group_key: &ProjectGroupKey,
+    workspaces: &[Entity<Workspace>],
+    linked_worktrees: &[git::repository::Worktree],
+    closed_project_worktrees: &[git::repository::Worktree],
+    cx: &App,
+) -> Vec<PathList> {
+    let open_folder_paths = workspaces
+        .iter()
+        .map(|workspace| workspace_path_list(workspace, cx))
+        .collect::<Vec<_>>();
+    let mut repositories = Vec::new();
+    for workspace in workspaces {
+        let project = workspace.read(cx).project().read(cx);
+        repositories.extend(
+            project
+                .repositories(cx)
+                .values()
+                .map(|repository| repository.read(cx)),
+        );
+    }
+    let reported_worktrees = repositories
+        .iter()
+        .flat_map(|repository| repository.linked_worktrees().iter().cloned())
+        .collect::<Vec<_>>();
+    let work_directories = repositories
+        .iter()
+        .map(|repository| repository.work_directory_abs_path.as_ref())
+        .collect::<HashSet<&Path>>();
+    let mut absent_main_paths = bare_main_paths(
+        repositories
+            .iter()
+            // Without a head commit the repository may still be loading, with no worktrees listed yet.
+            .filter(|repository| {
+                repository.is_linked_worktree() && repository.head_commit.is_some()
+            })
+            .map(|repository| {
+                (
+                    project::repo_identity_path(
+                        &repository.common_dir_abs_path,
+                        repository.path_style,
+                    ),
+                    repository.linked_worktrees(),
+                )
+            }),
+        &work_directories,
+    );
+    if !closed_project_worktrees.is_empty()
+        && !closed_project_worktrees
+            .iter()
+            .any(|worktree| worktree.is_main)
+    {
+        absent_main_paths.extend(group_key.path_list().paths().iter().cloned());
+    }
+    known_worktrees(
+        group_key.path_list(),
+        &open_folder_paths,
+        linked_worktrees,
+        &reported_worktrees,
+        &absent_main_paths,
+    )
+}
+
+fn stored_group_thread_ids(
+    group_key: &ProjectGroupKey,
+    group_workspaces: &[Entity<Workspace>],
+    linked_worktree_path_lists: &[PathList],
+    cx: &App,
+) -> HashSet<ThreadId> {
+    // The same folders the loaded path looks up, or legacy threads would be missed.
+    let folder_path_lists = std::iter::once(group_key.path_list().clone())
+        .chain(
+            group_workspaces
+                .iter()
+                .map(|workspace| workspace_path_list(workspace, cx))
+                .filter(|path_list| !path_list.paths().is_empty()),
+        )
+        .chain(linked_worktree_path_lists.iter().cloned())
+        .collect::<Vec<_>>();
+    let group_host = group_key.host();
+    let store = ThreadMetadataStore::global(cx).read(cx);
+    store
+        .entries_for_main_worktree_path(group_key.path_list(), group_host)
+        .chain(
+            folder_path_lists
+                .iter()
+                .flat_map(|path_list| store.entries_for_path(path_list, group_host)),
+        )
+        .map(|metadata| metadata.thread_id)
+        .collect()
+}
+
+fn linked_worktree_path_lists(linked_worktrees: &[git::repository::Worktree]) -> Vec<PathList> {
+    let mut linked_worktree_paths = linked_worktrees
+        .iter()
+        .map(|linked_worktree| PathList::new(std::slice::from_ref(&linked_worktree.path)))
+        .collect::<Vec<_>>();
 
     linked_worktree_paths.sort_by(|a, b| a.paths()[0].cmp(&b.paths()[0]));
     linked_worktree_paths
@@ -883,6 +1465,93 @@ fn connect_remote(
     remote_connection::connect_with_modal(&modal_workspace, connection_options, window, cx)
 }
 
+/// Opens a workspace on the worktree's folders. Returns `None` when they no longer exist.
+async fn open_worktree_workspace(
+    sidebar: &WeakEntity<Sidebar>,
+    key: &WorktreeKey,
+    project_key: ProjectGroupKey,
+    open_mode: OpenMode,
+    fs: Arc<dyn fs::Fs>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<Option<Entity<Workspace>>> {
+    // `find_or_create_workspace` silently opens the main folder instead of a missing one, and a
+    // thread created there would edit the wrong branch.
+    let folder_paths = if key.host.is_none() {
+        // A local workspace gets canonical paths, which git may spell differently. Looking them up
+        // finds the workspace a previous request opened.
+        let mut canonical_paths = Vec::new();
+        for path in key.folder_paths.ordered_paths() {
+            if fs.metadata(path).await?.is_none() {
+                return Ok(None);
+            }
+            let canonical_path = fs.canonicalize(path).await.log_err();
+            canonical_paths.push(canonical_path.unwrap_or_else(|| path.clone()));
+        }
+        PathList::new(&canonical_paths)
+    } else {
+        key.folder_paths.clone()
+    };
+
+    let (open_task, modal_workspace) = sidebar.update_in(cx, |sidebar, window, cx| {
+        let multi_workspace = sidebar
+            .multi_workspace
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("la finestra è stata chiusa"))?;
+        let active_workspace = multi_workspace.read(cx).workspace().clone();
+        let modal_workspace = active_workspace.clone();
+        let requested_paths = folder_paths.clone();
+        let open_task = multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.find_or_create_workspace(
+                requested_paths,
+                key.host.clone(),
+                Some(project_key),
+                |options, window, cx| connect_remote(active_workspace, options, window, cx),
+                None,
+                open_mode,
+                None,
+                window,
+                cx,
+            )
+        });
+        anyhow::Ok((open_task, modal_workspace))
+    })??;
+
+    let result = open_task.await;
+    remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+    let workspace = result?;
+
+    // The same fallback can't be checked up front on a remote host.
+    let opened_paths =
+        workspace.read_with(cx, |workspace, cx| PathList::new(&workspace.root_paths(cx)));
+    if opened_paths != folder_paths {
+        return Ok(None);
+    }
+
+    Ok(Some(workspace))
+}
+
+/// A new workspace has no agent panel until its panels have loaded, and creating an entry without
+/// one does nothing.
+async fn wait_for_agent_panel(
+    workspace: Entity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<Entity<Workspace>> {
+    let panels_task = workspace.update(cx, |workspace, _cx| workspace.take_panels_task());
+    let panels_result = match panels_task {
+        Some(panels_task) => panels_task.await,
+        None => Ok(()),
+    };
+    // A panel that fails to load is only logged by the app, so the task can succeed without it.
+    if workspace.read_with(cx, |workspace, cx| {
+        workspace.panel::<AgentPanel>(cx).is_some()
+    }) {
+        panels_result.log_err();
+        return Ok(workspace);
+    }
+    panels_result?;
+    Err(anyhow::anyhow!("il pannello dell'agente non è disponibile"))
+}
+
 // Per-project-group cache of the remote default branch, used to populate the
 // "Create New Worktree" submenu without doing git I/O while the menu is open.
 enum DefaultBranchCache {
@@ -929,6 +1598,9 @@ pub struct Sidebar {
     rename_editor: Entity<Editor>,
     list_state: ListState,
     contents: SidebarContents,
+    collapsed_worktrees: HashSet<WorktreeKey>,
+    /// Finished threads saved by an earlier session whose project has not been listed yet.
+    restored_notified_threads: HashSet<ThreadId>,
     /// The index of the list item that currently has the keyboard focus
     ///
     /// Note: This is NOT the same as the active item.
@@ -962,6 +1634,12 @@ pub struct Sidebar {
     draft_kinds: HashMap<ThreadId, DraftKind>,
     view: SidebarView,
     restoring_tasks: HashMap<agent_ui::ThreadId, Task<()>>,
+    opening_worktrees: HashMap<WorktreeKey, Task<()>>,
+    archiving_worktrees: HashSet<WorktreeKey>,
+    folders_on_disk: HashMap<PathBuf, FolderOnDisk>,
+    /// The text of a toast can't be read back.
+    #[cfg(test)]
+    worktree_errors: Vec<String>,
     recent_projects_popover_handle: PopoverMenuHandle<SidebarRecentProjects>,
     project_header_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
     project_header_new_thread_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
@@ -1091,6 +1769,17 @@ impl Sidebar {
         )
         .detach();
 
+        // Worktrees of projects that aren't open have no file watcher.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                for folder in this.folders_on_disk.values_mut() {
+                    folder.is_stale = true;
+                }
+                this.schedule_update_entries(false, cx);
+            }
+        })
+        .detach();
+
         let channels_with_threads = channels_with_threads(cx);
         cx.spawn(async move |this, cx| {
             let channels = channels_with_threads.await;
@@ -1122,6 +1811,8 @@ impl Sidebar {
             rename_editor,
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)),
             contents: SidebarContents::default(),
+            collapsed_worktrees: HashSet::new(),
+            restored_notified_threads: HashSet::new(),
             selection: None,
             active_entry: None,
             hovered_thread_index: None,
@@ -1138,6 +1829,11 @@ impl Sidebar {
             draft_kinds: HashMap::new(),
             view: SidebarView::default(),
             restoring_tasks: HashMap::new(),
+            opening_worktrees: HashMap::new(),
+            archiving_worktrees: HashSet::new(),
+            folders_on_disk: HashMap::new(),
+            #[cfg(test)]
+            worktree_errors: Vec::new(),
             recent_projects_popover_handle: PopoverMenuHandle::default(),
             project_header_menu_handles: HashMap::new(),
             project_header_new_thread_menu_handles: HashMap::new(),
@@ -1174,6 +1870,606 @@ impl Sidebar {
                 mw.serialize(cx);
             });
         }
+    }
+
+    fn is_worktree_collapsed(&self, key: &WorktreeKey) -> bool {
+        self.collapsed_worktrees.contains(key)
+    }
+
+    fn set_worktree_expanded(&mut self, key: &WorktreeKey, expanded: bool, cx: &mut Context<Self>) {
+        if expanded {
+            self.collapsed_worktrees.remove(key);
+        } else {
+            self.collapsed_worktrees.insert(key.clone());
+        }
+        self.serialize(cx);
+    }
+
+    fn is_removed_worktree(&self, key: &WorktreeKey) -> bool {
+        self.contents.entries.iter().any(|entry| {
+            matches!(entry, ListEntry::WorktreeHeader(header) if header.key == *key && header.is_removed)
+        })
+    }
+
+    fn is_empty_worktree(&self, key: &WorktreeKey) -> bool {
+        self.contents.entries.iter().any(|entry| {
+            matches!(entry, ListEntry::WorktreeHeader(header) if header.key == *key && header.is_empty())
+        })
+    }
+
+    fn toggle_worktree_collapse(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) {
+        // A search shows matching rows regardless, so the toggle would have no visible effect.
+        if self.has_filter_query(cx) || self.is_empty_worktree(key) {
+            return;
+        }
+        let is_collapsed = self.is_worktree_collapsed(key);
+        self.set_worktree_expanded(key, is_collapsed, cx);
+        self.update_entries(cx);
+    }
+
+    fn activate_worktree_header(
+        &mut self,
+        key: &WorktreeKey,
+        project_key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_empty_worktree(key) {
+            self.create_entry_in_worktree(key, project_key, window, cx);
+        } else {
+            self.toggle_worktree_collapse(key, cx);
+        }
+    }
+
+    fn worktree_name(&self, key: &WorktreeKey) -> SharedString {
+        self.contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::WorktreeHeader(header) if header.key == *key => {
+                    Some(header.label.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                key.folder_paths
+                    .ordered_paths()
+                    .filter_map(|path| path.file_name())
+                    .map(|name| name.to_string_lossy())
+                    .join(", ")
+                    .into()
+            })
+    }
+
+    fn create_entry_in_worktree(
+        &mut self,
+        key: &WorktreeKey,
+        project_key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.opening_worktrees.contains_key(key) {
+            return;
+        }
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+
+        let name = self.worktree_name(key);
+        let open_workspace =
+            multi_workspace
+                .read(cx)
+                .workspace_for_paths(&key.folder_paths, key.host.as_ref(), cx);
+        if open_workspace.is_none() && self.is_removed_worktree(key) {
+            self.show_worktree_error(
+                format!("Il worktree «{name}» è stato rimosso: non posso crearci un thread."),
+                cx,
+            );
+            return;
+        }
+
+        self.set_group_expanded(project_key, true, cx);
+        self.set_worktree_expanded(key, true, cx);
+        self.selection = None;
+        self.update_entries(cx);
+
+        if let Some(workspace) = &open_workspace
+            && workspace.read(cx).panel::<AgentPanel>(cx).is_some()
+        {
+            self.create_new_entry(workspace, window, cx);
+            return;
+        }
+
+        let fs = <dyn fs::Fs>::global(cx);
+        let task = cx.spawn_in(window, {
+            let key = key.clone();
+            let project_key = project_key.clone();
+            async move |this, cx| {
+                let workspace = match open_workspace {
+                    Some(workspace) => Ok(Some(workspace)),
+                    None => {
+                        open_worktree_workspace(
+                            &this,
+                            &key,
+                            project_key,
+                            OpenMode::Activate,
+                            fs,
+                            cx,
+                        )
+                        .await
+                    }
+                };
+                let result = match workspace {
+                    Ok(Some(workspace)) => wait_for_agent_panel(workspace, cx).await.map(Some),
+                    other => other,
+                };
+                this.update_in(cx, |this, window, cx| {
+                    this.opening_worktrees.remove(&key);
+                    let message = match result {
+                        Ok(Some(workspace)) => {
+                            this.create_new_entry(&workspace, window, cx);
+                            return;
+                        }
+                        Ok(None) => format!("La cartella del worktree «{name}» non esiste più."),
+                        Err(error) => {
+                            format!("Non riesco ad aprire il worktree «{name}»: {error:#}")
+                        }
+                    };
+                    this.show_worktree_error(message, cx);
+                })
+                .log_err();
+            }
+        });
+        self.opening_worktrees.insert(key.clone(), task);
+    }
+
+    /// Archives the threads of a worktree, saves its uncommitted changes in git and removes its
+    /// folder. Reopening one of the threads from the history restores everything.
+    fn archive_worktree(
+        &mut self,
+        key: &WorktreeKey,
+        project_key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.archiving_worktrees.insert(key.clone()) {
+            return;
+        }
+        cx.notify();
+
+        let name = self.worktree_name(key);
+        let is_removed = self.is_removed_worktree(key);
+        let fs = <dyn fs::Fs>::global(cx);
+        let key = key.clone();
+        let project_key = project_key.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = if is_removed {
+                Self::archive_removed_worktree(&this, &key, &name, cx).await
+            } else {
+                Self::archive_worktree_on_disk(&this, &key, project_key, &name, fs, cx).await
+            };
+            this.update(cx, |this, cx| {
+                this.archiving_worktrees.remove(&key);
+                if let Err(error) = result {
+                    this.show_worktree_error(
+                        format!("Non riesco ad archiviare il worktree «{name}»: {error:#}"),
+                        cx,
+                    );
+                }
+                for folder in this.folders_on_disk.values_mut() {
+                    folder.is_stale = true;
+                }
+                this.update_entries(cx);
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    async fn archive_worktree_on_disk(
+        this: &WeakEntity<Self>,
+        key: &WorktreeKey,
+        project_key: ProjectGroupKey,
+        name: &str,
+        fs: Arc<dyn fs::Fs>,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        let host = key.host.as_ref();
+        // The workspace must not outlive this block: it would keep the folder in use.
+        let plan = {
+            let open_workspace = this.read_with(cx, |this, cx| {
+                this.multi_workspace.upgrade().and_then(|multi_workspace| {
+                    multi_workspace
+                        .read(cx)
+                        .workspace_for_paths(&key.folder_paths, host, cx)
+                })
+            })?;
+            let workspace = match open_workspace {
+                Some(workspace) => workspace,
+                None => open_worktree_workspace(this, key, project_key, OpenMode::Add, fs, cx)
+                    .await?
+                    .context("la cartella non esiste più")?,
+            };
+            Self::wait_for_archive_workspace_metadata(&workspace, cx).await;
+
+            let (path, workspaces) = this.read_with(cx, |this, cx| {
+                let root_paths = workspace.read(cx).root_paths(cx);
+                let [path] = root_paths.as_slice() else {
+                    anyhow::bail!("è aperto insieme ad altre cartelle");
+                };
+                this.check_worktree_can_be_archived(path, host, cx)?;
+                Ok((path.to_path_buf(), this.archive_workspaces(cx)))
+            })??;
+            thread_worktree_archive::build_requested_root_plan(&path, host, &workspaces, cx).await?
+        };
+        let path = plan.root_path.clone();
+
+        let details = this.read_with(cx, |_, cx| worktree_archive_details(&plan, cx))?;
+        let title = format!("Archiviare il worktree «{name}»?");
+        if !confirm_worktree_archive(&title, &details, cx).await? {
+            return Ok(());
+        }
+
+        let (remove_task, close_item_tasks) = this.update_in(cx, |this, window, cx| {
+            // Things may have changed while the question was open.
+            this.check_worktree_can_be_archived(&path, host, cx)?;
+            let mut workspaces_to_remove = Vec::new();
+            let close_item_tasks = this.close_items_for_archived_worktrees(
+                std::slice::from_ref(&plan),
+                &mut workspaces_to_remove,
+                window,
+                cx,
+            );
+            anyhow::Ok((
+                this.remove_archived_workspaces(workspaces_to_remove, window, cx),
+                close_item_tasks,
+            ))
+        })??;
+        if !remove_task.await? {
+            return Ok(());
+        }
+        for task in close_item_tasks {
+            task.await?;
+        }
+
+        thread_worktree_archive::persist_worktree_state(&plan, cx)
+            .await
+            .context("non ho potuto salvare le modifiche, quindi thread e cartella restano")?;
+        this.update(cx, |this, cx| {
+            this.archive_threads_in_folder(&path, host, cx)
+        })?;
+
+        // From here on the saved state is never rolled back: a removal that fails halfway, for
+        // example because a program holds a file open, may already have deleted some files.
+        thread_worktree_archive::remove_root(plan, cx)
+            .await
+            .context(
+                "la cartella non è stata rimossa del tutto. Le modifiche sono salvate: per \
+                 ripristinarle riapri un suo thread dalla cronologia",
+            )
+    }
+
+    /// Git has already forgotten the worktree, so only its threads are archived.
+    async fn archive_removed_worktree(
+        this: &WeakEntity<Self>,
+        key: &WorktreeKey,
+        name: &str,
+        cx: &mut AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        let host = key.host.as_ref();
+        let [path] = key.folder_paths.paths() else {
+            anyhow::bail!("ha più cartelle");
+        };
+        let thread_count = this.read_with(cx, |this, cx| {
+            this.check_worktree_can_be_archived(path, host, cx)?;
+            anyhow::Ok(unarchived_threads_in_folder(path, host, cx).len())
+        })??;
+        let title = format!("Archiviare i thread del worktree «{name}»?");
+        let details = format!(
+            "Thread da archiviare: {thread_count}\n\n\
+             Il worktree è già stato rimosso: la cartella non viene toccata."
+        );
+        if !confirm_worktree_archive(&title, &details, cx).await? {
+            return Ok(());
+        }
+
+        let remove_task = this.update_in(cx, |this, window, cx| {
+            this.check_worktree_can_be_archived(path, host, cx)?;
+            let open_workspace = this.multi_workspace.upgrade().and_then(|multi_workspace| {
+                multi_workspace
+                    .read(cx)
+                    .workspace_for_paths(&key.folder_paths, host, cx)
+            });
+            anyhow::Ok(this.remove_archived_workspaces(
+                open_workspace.into_iter().collect(),
+                window,
+                cx,
+            ))
+        })??;
+        if remove_task.await? {
+            this.update(cx, |this, cx| {
+                this.archive_threads_in_folder(path, host, cx)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Returns whether the workspaces were closed, `false` if the user chose to keep them open.
+    fn remove_archived_workspaces(
+        &self,
+        workspaces: Vec<Entity<Workspace>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<bool>> {
+        if workspaces.is_empty() {
+            return Task::ready(Ok(true));
+        }
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return Task::ready(Ok(false));
+        };
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.remove(workspaces, RemovalIntent::KeepProject, window, cx)
+        })
+    }
+
+    fn archive_threads_in_folder(
+        &mut self,
+        path: &Path,
+        host: Option<&RemoteConnectionOptions>,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_empty_drafts_for_archive_targets([(path, host)], cx);
+        for thread_id in unarchived_threads_in_folder(path, host, cx) {
+            if self
+                .active_entry
+                .as_ref()
+                .is_some_and(|entry| entry.is_active_thread(&thread_id))
+            {
+                self.active_entry = None;
+            }
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.archive(thread_id, None, cx);
+            });
+        }
+    }
+
+    /// Refuses whatever would lose work or stop an agent, or could not be restored.
+    fn check_worktree_can_be_archived(
+        &self,
+        path: &Path,
+        host: Option<&RemoteConnectionOptions>,
+        cx: &App,
+    ) -> anyhow::Result<()> {
+        let window_workspaces = self
+            .multi_workspace
+            .upgrade()
+            .map(|multi_workspace| {
+                multi_workspace
+                    .read(cx)
+                    .workspaces()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let workspaces = self.archive_workspaces(cx);
+        for workspace in &workspaces {
+            let project = workspace.read(cx).project().read(cx);
+            if project.remote_connection_identity(cx) != host.map(|host| host.identity()) {
+                continue;
+            }
+            let Some(worktree_id) = project
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx))
+                .find(|worktree| worktree.abs_path().as_ref() == path)
+                .map(|worktree| worktree.id())
+            else {
+                continue;
+            };
+            anyhow::ensure!(
+                window_workspaces.contains(workspace),
+                "è aperto anche in un'altra finestra"
+            );
+            anyhow::ensure!(
+                !all_thread_infos_for_workspace(workspace, cx).any(|thread| matches!(
+                    thread.status,
+                    AgentThreadStatus::Running | AgentThreadStatus::WaitingForConfirmation
+                )),
+                "un thread è in esecuzione o aspetta una risposta"
+            );
+            anyhow::ensure!(
+                !project
+                    .dirty_buffers(cx)
+                    .any(|buffer_path| buffer_path.worktree_id == worktree_id),
+                "ci sono file aperti con modifiche non salvate"
+            );
+            // Git would only save which commit a nested repository is on, not its files.
+            anyhow::ensure!(
+                !project.repositories(cx).values().any(|repository| {
+                    let folder = repository.read(cx).snapshot().work_directory_abs_path;
+                    folder.as_ref() != path && folder.starts_with(path)
+                }),
+                "contiene un altro repository Git, che non verrebbe salvato"
+            );
+        }
+
+        anyhow::ensure!(
+            !TerminalThreadMetadataStore::try_global(cx).is_some_and(|store| {
+                store
+                    .read(cx)
+                    .path_is_referenced_by_terminal(None, path, host)
+            }),
+            "c'è un terminale aperto: chiudilo prima"
+        );
+
+        let mut has_thread = false;
+        for thread in ThreadMetadataStore::global(cx).read(cx).entries() {
+            if !thread.matches_remote_connection(host) || !thread.references_folder_path(path) {
+                continue;
+            }
+            has_thread |= !thread.is_draft();
+            if thread.archived || !Self::thread_blocks_worktree_archive(thread, &workspaces, cx) {
+                continue;
+            }
+            anyhow::ensure!(
+                !thread.is_draft(),
+                "c'è una bozza non inviata: inviala o eliminala prima"
+            );
+            anyhow::ensure!(
+                thread.folder_paths().paths().len() == 1,
+                "un thread lo usa insieme ad altre cartelle"
+            );
+        }
+        anyhow::ensure!(has_thread, "non ha nessun thread da cui ripristinarlo");
+        Ok(())
+    }
+
+    fn show_worktree_error(&mut self, message: String, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.worktree_errors.push(message.clone());
+        if let Some(workspace) = self.active_workspace(cx) {
+            Self::show_thread_title_toast(workspace, message, cx);
+        }
+    }
+
+    /// Reads the repositories of the listed projects, so that worktrees show before opening one.
+    fn refresh_folders_on_disk(
+        &mut self,
+        multi_workspace: &Entity<MultiWorkspace>,
+        cx: &mut Context<Self>,
+    ) {
+        if !ProjectSettings::get_global(cx).git.enabled.status {
+            self.folders_on_disk.clear();
+            return;
+        }
+        let multi_workspace = multi_workspace.read(cx);
+        let fs = multi_workspace.workspace().read(cx).app_state().fs.clone();
+        let folders = multi_workspace
+            .project_groups(cx)
+            .into_iter()
+            .filter_map(|group| {
+                let folder = local_project_folder(&group.key)?.clone();
+                Some((folder, (!group.workspaces.is_empty(), group.expanded)))
+            })
+            .collect::<HashMap<PathBuf, (bool, bool)>>();
+        self.folders_on_disk
+            .retain(|path, _| folders.contains_key(path));
+
+        for (path, (is_open, is_expanded)) in folders {
+            if let Some(folder) = self.folders_on_disk.get_mut(&path) {
+                if is_open {
+                    // The open project follows its own changes, unseen here.
+                    folder.is_stale = true;
+                    continue;
+                }
+                // A removed worktree is checked even when collapsed: its own state isn't shown.
+                let is_visible = is_expanded || folder.repository == FolderRepository::Missing;
+                if !folder.is_stale || !is_visible {
+                    continue;
+                }
+            }
+
+            let load = cx.spawn({
+                let path = path.clone();
+                let fs = fs.clone();
+                async move |this, cx| {
+                    let repository = cx
+                        .background_spawn(read_folder_repository(fs, path.clone()))
+                        .await;
+                    let Some(repository) = repository.log_err() else {
+                        return;
+                    };
+                    this.update(cx, |this, cx| {
+                        if let Some(folder) = this.folders_on_disk.get_mut(&path)
+                            && folder.repository != repository
+                        {
+                            folder.repository = repository;
+                            this.schedule_update_entries(false, cx);
+                        }
+                    })
+                    .ok();
+                }
+            });
+            let folder = self
+                .folders_on_disk
+                .entry(path)
+                .or_insert_with(|| FolderOnDisk {
+                    repository: FolderRepository::Unknown,
+                    is_stale: false,
+                    _load: Task::ready(()),
+                });
+            folder.is_stale = false;
+            folder._load = load;
+        }
+    }
+
+    fn worktrees_on_disk(&self, key: &ProjectGroupKey) -> Option<&[git::repository::Worktree]> {
+        match &self
+            .folders_on_disk
+            .get(local_project_folder(key)?)?
+            .repository
+        {
+            FolderRepository::Listed(worktrees) => Some(worktrees),
+            FolderRepository::Unknown | FolderRepository::Missing => None,
+        }
+    }
+
+    /// Opening the folder of a removed worktree makes it a project of its own, threads included.
+    /// Finds the project each one came from.
+    fn find_removed_worktrees(
+        &self,
+        groups: &[ProjectGroup],
+        cx: &App,
+    ) -> HashMap<ProjectGroupKey, ProjectGroupKey> {
+        let mut leftover_folders = Vec::new();
+        let mut repositories = HashMap::new();
+        for group in groups {
+            let Some(folder) = local_project_folder(&group.key) else {
+                continue;
+            };
+            if self.worktrees_on_disk(&group.key).is_some() {
+                repositories.insert(folder, &group.key);
+            } else if self
+                .folders_on_disk
+                .get(folder)
+                .is_some_and(|on_disk| on_disk.repository == FolderRepository::Missing)
+            {
+                leftover_folders.push((folder, &group.key));
+            }
+        }
+        if leftover_folders.is_empty() || repositories.is_empty() {
+            return HashMap::new();
+        }
+
+        // Threads archived before the folder was opened again still name the original project.
+        let thread_store = ThreadMetadataStore::global(cx).read(cx);
+        let recorded_projects = thread_store
+            .entries()
+            .filter(|thread| thread.remote_connection.is_none())
+            .flat_map(|thread| thread.worktree_paths.ordered_pairs())
+            .filter(|(main_path, folder_path)| {
+                main_path != folder_path && repositories.contains_key(main_path)
+            })
+            .map(|(main_path, folder_path)| (folder_path, main_path))
+            .collect::<HashMap<&PathBuf, &PathBuf>>();
+        let worktree_directory = &ProjectSettings::get_global(cx).git.worktree_directory;
+
+        leftover_folders
+            .into_iter()
+            .filter_map(|(folder, key)| {
+                let project_key = recorded_projects
+                    .get(folder)
+                    .and_then(|main_path| repositories.get(main_path))
+                    .or_else(|| {
+                        repositories
+                            .iter()
+                            .find(|(main_path, _)| {
+                                is_managed_worktree_path(folder, main_path, worktree_directory)
+                            })
+                            .map(|(_, project_key)| project_key)
+                    })?;
+                Some((key.clone(), (*project_key).clone()))
+            })
+            .collect()
     }
 
     fn is_active_workspace(&self, workspace: &Entity<Workspace>, cx: &App) -> bool {
@@ -1607,6 +2903,7 @@ impl Sidebar {
         let query = self.filter_editor.read(cx).text(cx);
 
         let previous = mem::take(&mut self.contents);
+        let mut restored_notified_threads = mem::take(&mut self.restored_notified_threads);
 
         let old_statuses = &self.live_thread_statuses;
 
@@ -1621,6 +2918,7 @@ impl Sidebar {
         let mut project_header_indices: Vec<usize> = Vec::new();
         let mut seen_thread_ids: HashSet<agent_ui::ThreadId> = HashSet::new();
         let mut seen_terminal_ids: HashSet<TerminalId> = HashSet::new();
+        let mut worktrees_with_rows: HashSet<WorktreeKey> = HashSet::new();
 
         let has_open_projects = workspaces
             .iter()
@@ -1640,7 +2938,36 @@ impl Sidebar {
             (icon, icon_from_external_svg)
         };
 
-        let groups = mw.project_groups(cx);
+        let mut groups = mw.project_groups(cx);
+        let closed_project_worktrees: HashMap<ProjectGroupKey, &[git::repository::Worktree]> =
+            groups
+                .iter()
+                .filter(|group| group.workspaces.is_empty())
+                .filter_map(|group| Some((group.key.clone(), self.worktrees_on_disk(&group.key)?)))
+                .collect();
+        let removed_worktrees = self.find_removed_worktrees(&groups, cx);
+        let mut removed_by_project: HashMap<ProjectGroupKey, Vec<ProjectGroupKey>> = HashMap::new();
+        let mut workspaces_by_project: HashMap<ProjectGroupKey, Vec<Entity<Workspace>>> =
+            HashMap::new();
+        groups.retain_mut(|group| {
+            let Some(project_key) = removed_worktrees.get(&group.key) else {
+                return true;
+            };
+            removed_by_project
+                .entry(project_key.clone())
+                .or_default()
+                .push(group.key.clone());
+            workspaces_by_project
+                .entry(project_key.clone())
+                .or_default()
+                .append(&mut group.workspaces);
+            false
+        });
+        for group in &mut groups {
+            if let Some(workspaces) = workspaces_by_project.remove(&group.key) {
+                group.workspaces.extend(workspaces);
+            }
+        }
         let mut live_notified_terminal_ids: HashSet<TerminalId> = HashSet::new();
         for workspace in &workspaces {
             if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
@@ -1667,27 +2994,55 @@ impl Sidebar {
         let path_detail_map: HashMap<PathBuf, usize> =
             all_paths.into_iter().zip(path_details).collect();
 
-        let mut branch_by_path: HashMap<PathBuf, SharedString> = HashMap::new();
+        let mut repository_snapshots = Vec::new();
         for ws in &workspaces {
             let project = ws.read(cx).project().read(cx);
-            for repo in project.repositories(cx).values() {
-                let snapshot = repo.read(cx).snapshot();
-                if let Some(branch) = &snapshot.branch {
-                    branch_by_path.insert(
-                        snapshot.work_directory_abs_path.to_path_buf(),
-                        SharedString::from(Arc::<str>::from(branch.name())),
-                    );
-                }
-                for linked_wt in snapshot.linked_worktrees() {
-                    if let Some(branch) = linked_wt.branch_name() {
-                        branch_by_path.insert(
-                            linked_wt.path.clone(),
-                            SharedString::from(Arc::<str>::from(branch)),
-                        );
-                    }
-                }
+            repository_snapshots.extend(
+                project
+                    .repositories(cx)
+                    .values()
+                    .map(|repo| repo.read(cx).snapshot()),
+            );
+        }
+        let mut branch_by_path: HashMap<PathBuf, WorktreeBranch> = HashMap::new();
+        for linked_wt in closed_project_worktrees
+            .values()
+            .flat_map(|worktrees| worktrees.iter())
+            .chain(
+                repository_snapshots
+                    .iter()
+                    .flat_map(|snapshot| snapshot.linked_worktrees()),
+            )
+        {
+            let branch = match linked_wt.branch_name() {
+                Some(name) => WorktreeBranch::Named(SharedString::from(Arc::<str>::from(name))),
+                None => WorktreeBranch::Detached,
+            };
+            branch_by_path.insert(linked_wt.path.clone(), branch);
+        }
+        // Applied last so that a repository's own state wins over what others list for its path.
+        for snapshot in &repository_snapshots {
+            let branch = match &snapshot.branch {
+                Some(branch) => Some(WorktreeBranch::Named(SharedString::from(Arc::<str>::from(
+                    branch.name(),
+                )))),
+                // Without a head commit the repository may still be loading.
+                None => snapshot
+                    .head_commit
+                    .is_some()
+                    .then_some(WorktreeBranch::Detached),
+            };
+            if let Some(branch) = branch {
+                branch_by_path.insert(snapshot.work_directory_abs_path.to_path_buf(), branch);
             }
         }
+        let branch_names: HashMap<PathBuf, SharedString> = branch_by_path
+            .iter()
+            .filter_map(|(path, branch)| match branch {
+                WorktreeBranch::Named(name) => Some((path.clone(), name.clone())),
+                WorktreeBranch::Detached | WorktreeBranch::Unknown => None,
+            })
+            .collect();
 
         for group in &groups {
             let group_key = &group.key;
@@ -1697,21 +3052,45 @@ impl Sidebar {
                 .iter()
                 .map(|ws| (workspace_path_list(ws, cx), ws))
                 .collect();
+            let removed_worktrees_of_group = removed_by_project
+                .get(group_key)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             let resolve_workspace = |folder_paths: &PathList| -> ThreadEntryWorkspace {
                 workspace_by_path_list
                     .get(folder_paths)
                     .map(|ws| ThreadEntryWorkspace::Open((*ws).clone()))
                     .unwrap_or_else(|| ThreadEntryWorkspace::Closed {
                         folder_paths: folder_paths.clone(),
-                        project_group_key: group_key.clone(),
+                        // Opened on its own, the folder of a removed worktree is a separate project.
+                        project_group_key: removed_worktrees_of_group
+                            .iter()
+                            .find(|removed| removed.path_list() == folder_paths)
+                            .unwrap_or(group_key)
+                            .clone(),
                     })
             };
-            let linked_worktree_path_lists =
-                linked_worktree_path_lists_for_workspaces(group_workspaces, cx);
+            let closed_worktrees = closed_project_worktrees
+                .get(group_key)
+                .copied()
+                .unwrap_or_default();
+            let mut linked_worktrees = linked_worktrees_for_workspaces(group_workspaces, cx);
+            linked_worktrees.extend(
+                closed_worktrees
+                    .iter()
+                    .filter(|worktree| !worktree.is_main)
+                    .cloned(),
+            );
+            let mut linked_worktree_path_lists = linked_worktree_path_lists(&linked_worktrees);
+            linked_worktree_path_lists.extend(
+                removed_worktrees_of_group
+                    .iter()
+                    .map(|removed| removed.path_list().clone()),
+            );
             let make_terminal_entry =
                 |metadata: TerminalThreadMetadata, workspace: ThreadEntryWorkspace| {
                     let worktrees =
-                        worktree_info_from_thread_paths(&metadata.worktree_paths, &branch_by_path);
+                        worktree_info_from_thread_paths(&metadata.worktree_paths, &branch_names);
                     let has_notification =
                         live_notified_terminal_ids.contains(&metadata.terminal_id);
                     TerminalEntry {
@@ -1768,13 +3147,7 @@ impl Sidebar {
                     .entries_for_path(worktree_path_list, group_host)
                     .cloned()
                 {
-                    push_terminal_metadata(
-                        row,
-                        ThreadEntryWorkspace::Closed {
-                            folder_paths: worktree_path_list.clone(),
-                            project_group_key: group_key.clone(),
-                        },
-                    );
+                    push_terminal_metadata(row, resolve_workspace(worktree_path_list));
                 }
             }
             current_terminal_ids.extend(
@@ -1793,6 +3166,20 @@ impl Sidebar {
 
             let label = group_key.display_name(&path_detail_map);
 
+            // Before the counts below and the rule that clears the active thread's indicator.
+            if !restored_notified_threads.is_empty() {
+                for thread_id in stored_group_thread_ids(
+                    group_key,
+                    group_workspaces,
+                    &linked_worktree_path_lists,
+                    cx,
+                ) {
+                    if restored_notified_threads.remove(&thread_id) {
+                        notified_threads.insert(thread_id);
+                    }
+                }
+            }
+
             let is_collapsed = self.is_group_collapsed(group_key, cx);
             let should_load_threads = !is_collapsed || !query.is_empty();
 
@@ -1806,8 +3193,7 @@ impl Sidebar {
                 .flat_map(|ws| all_thread_infos_for_workspace(ws, cx));
 
             let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
-            let mut has_running_threads = false;
-            let mut waiting_thread_count: usize = 0;
+            let mut project_status = StatusCounts::default();
             let group_host = group_key.host();
 
             if should_load_threads {
@@ -1817,7 +3203,7 @@ impl Sidebar {
                     |row: ThreadMetadata, workspace: ThreadEntryWorkspace| -> Arc<ThreadEntry> {
                         let (icon, icon_from_external_svg) = resolve_agent_icon(&row.agent_id);
                         let worktrees =
-                            worktree_info_from_thread_paths(&row.worktree_paths, &branch_by_path);
+                            worktree_info_from_thread_paths(&row.worktree_paths, &branch_names);
                         // Start drafts as `WithContent`; the post-processing
                         // pass below downgrades them to `Empty` if no draft
                         // label can be derived.
@@ -1913,10 +3299,7 @@ impl Sidebar {
                         }
                         threads.push(make_thread_entry(
                             row,
-                            ThreadEntryWorkspace::Closed {
-                                folder_paths: worktree_path_list.clone(),
-                                project_group_key: group_key.clone(),
-                            },
+                            resolve_workspace(worktree_path_list),
                         ));
                     }
                 }
@@ -1954,19 +3337,9 @@ impl Sidebar {
                     Some(thread.metadata.thread_id) == active_panel_thread_id
                 });
 
-                // Build a lookup from live_infos and compute running/waiting
-                // counts in a single pass.
-                let mut live_info_by_session: HashMap<acp::SessionId, ActiveThreadInfo> =
-                    HashMap::new();
-                for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
-                        waiting_thread_count += 1;
-                    }
-                    live_info_by_session.insert(info.session_id.clone(), info);
-                }
+                let live_info_by_session: HashMap<acp::SessionId, ActiveThreadInfo> = live_infos
+                    .map(|info| (info.session_id.clone(), info))
+                    .collect();
 
                 // Merge live info into threads and update notification state
                 // in a single pass.
@@ -1988,13 +3361,11 @@ impl Sidebar {
                                 .is_some_and(|active| active == entry.workspace())
                     });
 
-                    if thread.status == AgentThreadStatus::Completed
-                        && !is_active_thread
-                        && session_id
-                            .as_ref()
-                            .and_then(|sid| old_statuses.get(sid))
-                            .is_some_and(|(s, _)| *s == AgentThreadStatus::Running)
-                    {
+                    let old_status = session_id
+                        .as_ref()
+                        .and_then(|session_id| old_statuses.get(session_id))
+                        .map(|(status, _)| *status);
+                    if !is_active_thread && has_just_finished(old_status, thread.status) {
                         notified_threads.insert(thread.metadata.thread_id);
                     }
 
@@ -2009,12 +3380,10 @@ impl Sidebar {
                     b_time.cmp(&a_time)
                 });
             } else {
+                let mut counted_session_ids: HashSet<acp::SessionId> = HashSet::new();
                 for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
-                        waiting_thread_count += 1;
+                    if counted_session_ids.insert(info.session_id.clone()) {
+                        project_status.record(info.status, false);
                     }
                     // Resolve the thread_id for this session so we can
                     // track its status and detect transitions even while
@@ -2032,9 +3401,7 @@ impl Sidebar {
                     if let Some(thread_id) = thread_id {
                         let old_status = old_statuses.get(&info.session_id).map(|(s, _)| *s);
                         new_live_statuses.insert(info.session_id.clone(), (info.status, thread_id));
-                        if info.status == AgentThreadStatus::Completed
-                            && old_status == Some(AgentThreadStatus::Running)
-                        {
+                        if has_just_finished(old_status, info.status) {
                             notified_threads.insert(thread_id);
                         }
                     }
@@ -2065,40 +3432,125 @@ impl Sidebar {
             };
             let has_threads = has_visible_rows || has_stored_thread_rows;
 
+            // Counted before search filtering, and after live info and notifications were applied.
+            let mut status_by_worktree: HashMap<PathList, StatusCounts> = HashMap::new();
+            let row_statuses = threads
+                .iter()
+                .map(|thread| {
+                    (
+                        thread.metadata.folder_paths(),
+                        thread.status,
+                        notified_threads.contains(&thread.metadata.thread_id),
+                    )
+                })
+                .chain(terminals.iter().map(|terminal| {
+                    (
+                        terminal.metadata.folder_paths(),
+                        AgentThreadStatus::Completed,
+                        notified_terminals.contains(&terminal.metadata.terminal_id),
+                    )
+                }));
+            for (folder_paths, status, is_notified) in row_statuses {
+                project_status.record(status, is_notified);
+                status_by_worktree
+                    .entry(folder_paths.clone())
+                    .or_default()
+                    .record(status, is_notified);
+            }
+
+            // Registered before search filtering and collapsed worktrees hide rows, or the retain
+            // below would drop their notifications for good.
+            current_thread_ids.extend(threads.iter().map(|thread| thread.metadata.thread_id));
+
+            // A collapsed project lists no rows, so it needs no grouping.
+            let worktree_grouping = if should_load_threads {
+                let known_worktrees = known_worktree_paths(
+                    group_key,
+                    group_workspaces,
+                    &linked_worktrees,
+                    closed_worktrees,
+                    cx,
+                );
+                // Decided before search filtering, so that headers don't come and go while typing.
+                let has_worktree_headers = known_worktrees
+                    .iter()
+                    .chain(
+                        terminals
+                            .iter()
+                            .map(|terminal| terminal.metadata.folder_paths()),
+                    )
+                    .chain(threads.iter().map(|thread| thread.metadata.folder_paths()))
+                    .unique()
+                    .nth(1)
+                    .is_some();
+                has_worktree_headers.then(|| WorktreeGrouping {
+                    project_key: group_key,
+                    branch_by_path: &branch_by_path,
+                    branch_names: &branch_names,
+                    open_worktree_paths: group_workspaces
+                        .iter()
+                        .map(|ws| {
+                            (
+                                workspace_path_list(ws, cx),
+                                ws.read(cx).project().read(cx).worktree_paths(cx),
+                            )
+                        })
+                        .collect(),
+                    known_worktrees,
+                    removed_worktrees: removed_worktrees_of_group,
+                    collapsed_worktrees: &self.collapsed_worktrees,
+                    status_by_worktree: &status_by_worktree,
+                })
+            } else {
+                None
+            };
+
+            if worktree_grouping.is_some() {
+                worktrees_with_rows.extend(status_by_worktree.keys().map(|folder_paths| {
+                    WorktreeKey {
+                        host: group_key.host().cloned(),
+                        folder_paths: folder_paths.clone(),
+                    }
+                }));
+            }
+
             if !query.is_empty() {
                 let workspace_highlight_positions =
                     fuzzy_match_positions(&query, &label).unwrap_or_default();
                 let workspace_matched = !workspace_highlight_positions.is_empty();
 
-                let mut matched_threads: Vec<Arc<ThreadEntry>> = Vec::new();
-                for mut thread in threads {
+                let mut search = SearchMatches {
+                    query: &query,
+                    project_matched: workspace_matched,
+                    unmatched_threads: HashSet::new(),
+                    unmatched_terminals: HashSet::new(),
+                };
+
+                for thread in &mut threads {
+                    let thread = Arc::make_mut(thread);
                     let mut worktree_matched = false;
-                    {
-                        let thread = Arc::make_mut(&mut thread);
-                        let title = thread.metadata.display_title();
-                        if let Some(positions) = fuzzy_match_positions(&query, title.as_ref()) {
-                            thread.highlight_positions = positions;
-                        }
-                        for worktree in &mut thread.worktrees {
-                            let Some(name) = worktree.worktree_name.as_ref() else {
-                                continue;
-                            };
-                            if let Some(positions) = fuzzy_match_positions(&query, name) {
-                                worktree.highlight_positions = positions;
-                                worktree_matched = true;
-                            }
+                    let title = thread.metadata.display_title();
+                    if let Some(positions) = fuzzy_match_positions(&query, title.as_ref()) {
+                        thread.highlight_positions = positions;
+                    }
+                    for worktree in &mut thread.worktrees {
+                        let Some(name) = worktree.worktree_name.as_ref() else {
+                            continue;
+                        };
+                        if let Some(positions) = fuzzy_match_positions(&query, name) {
+                            worktree.highlight_positions = positions;
+                            worktree_matched = true;
                         }
                     }
-                    if workspace_matched
-                        || !thread.highlight_positions.is_empty()
-                        || worktree_matched
+                    if !workspace_matched
+                        && thread.highlight_positions.is_empty()
+                        && !worktree_matched
                     {
-                        matched_threads.push(thread);
+                        search.unmatched_threads.insert(thread.metadata.thread_id);
                     }
                 }
 
-                let mut matched_terminals: Vec<TerminalEntry> = Vec::new();
-                for mut terminal in terminals {
+                for terminal in &mut terminals {
                     let mut terminal_matched = false;
                     let terminal_title = terminal.metadata.display_title();
                     if let Some(positions) = fuzzy_match_positions(&query, terminal_title.as_ref())
@@ -2116,78 +3568,77 @@ impl Sidebar {
                             worktree_matched = true;
                         }
                     }
-                    if workspace_matched || terminal_matched || worktree_matched {
-                        matched_terminals.push(terminal);
+                    if !workspace_matched && !terminal_matched && !worktree_matched {
+                        search
+                            .unmatched_terminals
+                            .insert(terminal.metadata.terminal_id);
                     }
                 }
 
-                if matched_threads.is_empty() && matched_terminals.is_empty() && !workspace_matched
-                {
-                    continue;
+                // Worktree headers can match on their own, so grouped rows are filtered later.
+                if worktree_grouping.is_none() {
+                    threads.retain(|thread| {
+                        !search
+                            .unmatched_threads
+                            .contains(&thread.metadata.thread_id)
+                    });
+                    terminals.retain(|terminal| {
+                        !search
+                            .unmatched_terminals
+                            .contains(&terminal.metadata.terminal_id)
+                    });
                 }
 
-                // Check for notifications: threads that completed while not active.
-                let has_thread_notifications = matched_threads
-                    .iter()
-                    .any(|t| notified_threads.contains(&t.metadata.thread_id));
-                let has_terminal_notifications = matched_terminals
-                    .iter()
-                    .any(|t| notified_terminals.contains(&t.metadata.terminal_id));
-
-                project_header_indices.push(entries.len());
+                let project_header_ix = entries.len();
                 entries.push(ListEntry::ProjectHeader {
                     key: group_key.clone(),
                     label,
                     highlight_positions: workspace_highlight_positions,
-                    has_running_threads,
-                    waiting_thread_count,
-                    has_notifications: has_thread_notifications || has_terminal_notifications,
+                    status: project_status,
                     is_active,
                     has_threads,
                 });
 
                 Self::push_entries_by_display_time(
                     &mut entries,
-                    matched_terminals,
-                    matched_threads,
+                    terminals,
+                    threads,
+                    worktree_grouping,
+                    Some(&search),
                     &mut current_session_ids,
-                    &mut current_thread_ids,
                 );
-            } else {
-                let has_terminal_notifications = terminals
-                    .iter()
-                    .any(|t| notified_terminals.contains(&t.metadata.terminal_id));
 
+                if !workspace_matched && entries.len() == project_header_ix + 1 {
+                    entries.pop();
+                    continue;
+                }
+                project_header_indices.push(project_header_ix);
+            } else {
                 // When collapsed, threads aren't loaded into `threads`, so we
-                // query the store for thread IDs to check notifications and
+                // query the store for thread IDs to count notifications and
                 // to prevent the retain below from purging them.
-                let has_thread_notifications = if threads.is_empty() && !notified_threads.is_empty()
-                {
-                    let thread_store = ThreadMetadataStore::global(cx);
-                    let store = thread_store.read(cx);
-                    let group_thread_ids = store
-                        .entries_for_main_worktree_path(group_key.path_list(), group_host)
-                        .chain(store.entries_for_path(group_key.path_list(), group_host))
-                        .map(|m| m.thread_id)
-                        .collect::<HashSet<_>>();
+                if threads.is_empty() && !notified_threads.is_empty() {
+                    let group_thread_ids = stored_group_thread_ids(
+                        group_key,
+                        group_workspaces,
+                        &linked_worktree_path_lists,
+                        cx,
+                    );
                     current_thread_ids.extend(group_thread_ids.iter());
-                    group_thread_ids
-                        .iter()
-                        .any(|id| notified_threads.contains(id))
-                } else {
-                    threads
-                        .iter()
-                        .any(|t| notified_threads.contains(&t.metadata.thread_id))
-                };
+                    if !should_load_threads {
+                        project_status.finished += group_thread_ids
+                            .iter()
+                            .filter(|id| notified_threads.contains(*id))
+                            .count();
+                    }
+                }
 
                 project_header_indices.push(entries.len());
                 entries.push(ListEntry::ProjectHeader {
                     key: group_key.clone(),
                     label,
                     highlight_positions: Vec::new(),
-                    has_running_threads,
-                    waiting_thread_count,
-                    has_notifications: has_thread_notifications || has_terminal_notifications,
+                    status: project_status,
                     is_active,
                     has_threads,
                 });
@@ -2200,8 +3651,9 @@ impl Sidebar {
                     &mut entries,
                     terminals,
                     threads,
+                    worktree_grouping,
+                    None,
                     &mut current_session_ids,
-                    &mut current_thread_ids,
                 );
             }
         }
@@ -2215,13 +3667,34 @@ impl Sidebar {
 
         self.live_thread_statuses = new_live_statuses;
 
+        let thread_store = ThreadMetadataStore::global(cx).read(cx);
+        // Until the store has loaded, every thread looks missing.
+        if thread_store.is_loaded() {
+            restored_notified_threads.retain(|thread_id| {
+                thread_store
+                    .entry(*thread_id)
+                    .is_some_and(|thread| !thread.archived)
+            });
+        }
+        self.restored_notified_threads = restored_notified_threads;
+
         self.contents = SidebarContents {
             entries,
             notified_threads,
             notified_terminals,
             project_header_indices,
             has_open_projects,
+            worktrees_with_rows,
+            removed_worktrees,
         };
+    }
+
+    fn notified_threads_to_save(&self) -> HashSet<ThreadId> {
+        self.contents
+            .notified_threads
+            .union(&self.restored_notified_threads)
+            .copied()
+            .collect()
     }
 
     fn schedule_update_entries(&mut self, select_first_after_update: bool, cx: &mut Context<Self>) {
@@ -2253,8 +3726,10 @@ impl Sidebar {
 
         self.move_saved_entries_of_open_checkouts(&multi_workspace, cx);
         regroup_unused_legacy_delta_project_groups(&multi_workspace, cx);
+        self.refresh_folders_on_disk(&multi_workspace, cx);
 
         let had_notifications = self.has_notifications(cx);
+        let previously_saved_threads = self.notified_threads_to_save();
         let previous_shapes: Vec<EntryShape> =
             self.entry_shapes(multi_workspace.read(cx)).collect();
 
@@ -2266,6 +3741,10 @@ impl Sidebar {
         self.apply_list_state_diff(&previous_shapes, multi_workspace.read(cx));
 
         self.prefetch_worktree_default_branches(cx);
+
+        if previously_saved_threads != self.notified_threads_to_save() {
+            self.serialize(cx);
+        }
 
         if had_notifications != self.has_notifications(cx) {
             multi_workspace.update(cx, |_, cx| {
@@ -2310,19 +3789,47 @@ impl Sidebar {
         &'a self,
         multi_workspace: &'a MultiWorkspace,
     ) -> impl Iterator<Item = EntryShape> + 'a {
-        self.contents.entries.iter().map(move |entry| match entry {
-            ListEntry::ProjectHeader {
-                key, has_threads, ..
-            } => EntryShape::ProjectHeader {
-                key: key.clone(),
-                has_threads: *has_threads,
-                is_collapsed: multi_workspace
-                    .group_state_by_key(key)
-                    .map(|state| !state.expanded)
-                    .unwrap_or(false),
-            },
-            ListEntry::Thread(thread) => EntryShape::Thread(thread.metadata.thread_id),
-            ListEntry::Terminal(terminal) => EntryShape::Terminal(terminal.metadata.terminal_id),
+        self.contents
+            .entries
+            .iter()
+            .enumerate()
+            .map(move |(ix, entry)| match entry {
+                ListEntry::ProjectHeader {
+                    key, has_threads, ..
+                } => EntryShape::ProjectHeader {
+                    key: key.clone(),
+                    has_threads: *has_threads || self.is_followed_by_worktree_header(ix),
+                    is_collapsed: multi_workspace
+                        .group_state_by_key(key)
+                        .map(|state| !state.expanded)
+                        .unwrap_or(false),
+                },
+                ListEntry::WorktreeHeader(header) => EntryShape::WorktreeHeader(header.key.clone()),
+                ListEntry::Thread(thread) => EntryShape::Thread(thread.metadata.thread_id),
+                ListEntry::Terminal(terminal) => {
+                    EntryShape::Terminal(terminal.metadata.terminal_id)
+                }
+            })
+    }
+
+    fn is_followed_by_worktree_header(&self, project_header_ix: usize) -> bool {
+        matches!(
+            self.contents.entries.get(project_header_ix + 1),
+            Some(ListEntry::WorktreeHeader(_))
+        )
+    }
+
+    fn is_under_worktree_header(&self, ix: usize) -> bool {
+        self.contents.entries.get(..ix).is_some_and(|preceding| {
+            preceding
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    ListEntry::ProjectHeader { .. } => Some(false),
+                    ListEntry::WorktreeHeader(_) => Some(true),
+                    ListEntry::Thread(_) | ListEntry::Terminal(_) => None,
+                })
+                .unwrap_or(false)
         })
     }
 
@@ -2443,9 +3950,7 @@ impl Sidebar {
                 key,
                 label,
                 highlight_positions,
-                has_running_threads,
-                waiting_thread_count,
-                has_notifications,
+                status,
                 is_active: is_active_group,
                 has_threads,
             } => {
@@ -2460,15 +3965,17 @@ impl Sidebar {
                     key,
                     label,
                     highlight_positions,
-                    *has_running_threads,
-                    *waiting_thread_count,
-                    *has_notifications,
+                    *status,
                     *is_active_group,
                     is_selected,
                     *has_threads,
                     // has_active_draft,
                     cx,
                 )
+            }
+            ListEntry::WorktreeHeader(header) => {
+                self.project_header_menu_handles.entry(ix).or_default();
+                self.render_worktree_header(ix, header, is_selected, cx)
             }
             ListEntry::Thread(thread) => self.render_thread(ix, thread, is_active, is_selected, cx),
             ListEntry::Terminal(terminal) => {
@@ -2486,6 +3993,196 @@ impl Sidebar {
         } else {
             rendered
         }
+    }
+
+    fn render_worktree_header(
+        &self,
+        ix: usize,
+        header: &WorktreeHeader,
+        is_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let has_filter = self.has_filter_query(cx);
+        let can_collapse = !has_filter && !header.is_empty();
+        let is_collapsed = can_collapse && self.is_worktree_collapsed(&header.key);
+        let disclosure_icon = if is_collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        let key = header.key.clone();
+        let project_key = header.project_key.clone();
+        let group_name = SharedString::from(format!("worktree-header-group-{ix}"));
+        let new_thread_button = IconButton::new(("worktree-new-thread", ix), IconName::Plus)
+            .icon_size(IconSize::Small)
+            .tooltip(Tooltip::text(format!("Nuovo thread in {}", header.label)))
+            .when(!header.is_empty(), |this| {
+                this.visible_on_hover(&group_name)
+            })
+            .on_click(cx.listener({
+                let key = header.key.clone();
+                let project_key = header.project_key.clone();
+                move |this, _, window, cx| {
+                    this.create_entry_in_worktree(&key, &project_key, window, cx);
+                }
+            }));
+        let is_archiving = self.archiving_worktrees.contains(&header.key);
+        let menu_handle = (header.can_be_archived() && !is_archiving).then(|| {
+            self.project_header_menu_handles
+                .get(&ix)
+                .cloned()
+                .unwrap_or_default()
+        });
+        let menu = menu_handle
+            .clone()
+            .map(|menu_handle| self.render_worktree_menu(ix, header, menu_handle, &group_name, cx));
+        let color = cx.theme().colors();
+
+        h_flex()
+            .id(SharedString::from(format!("worktree-header-{ix}")))
+            .group(&group_name)
+            .h(Tab::content_height(cx))
+            .w_full()
+            .pl_2()
+            .pr_2()
+            .gap_1()
+            .border_1()
+            .border_r_2()
+            .map(|this| {
+                if is_focused {
+                    this.border_color(color.panel_focused_border)
+                } else {
+                    this.border_color(gpui::transparent_black())
+                }
+            })
+            .when(can_collapse || header.is_empty(), |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(color.ghost_element_hover))
+            })
+            .child(
+                // Takes up its room even when there is nothing to open, to keep names aligned.
+                div()
+                    .flex_none()
+                    .when(!can_collapse, |this| this.invisible())
+                    .child(
+                        Icon::new(disclosure_icon)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+            .child(
+                div().min_w_0().child(
+                    HighlightedLabel::new(header.label.clone(), header.label_highlights.clone())
+                        .weight(FontWeight::MEDIUM)
+                        .color(if header.is_empty() {
+                            Color::Muted
+                        } else {
+                            Color::Default
+                        })
+                        .truncate(),
+                ),
+            )
+            .when(is_collapsed, |this| {
+                this.child(
+                    div().flex_none().child(
+                        Label::new(format!("({})", header.entry_count))
+                            .size(LabelSize::Small)
+                            .color(Color::Placeholder),
+                    ),
+                )
+            })
+            .when(header.status != StatusCounts::default(), |this| {
+                this.child(render_status_indicators("worktree-", ix, header.status))
+            })
+            .child(h_flex().flex_1().min_w_0().justify_end().map(|this| {
+                if header.is_removed || is_archiving {
+                    this.child(
+                        Label::new(if is_archiving {
+                            ARCHIVING_WORKTREE_LABEL
+                        } else {
+                            REMOVED_WORKTREE_LABEL
+                        })
+                        .size(LabelSize::Small)
+                        .color(Color::Placeholder)
+                        .italic(),
+                    )
+                } else {
+                    this.when_some(header.branch_label(), |this, branch_label| {
+                        this.child(
+                            HighlightedLabel::new(branch_label, header.branch_highlights.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Placeholder)
+                                .truncate(),
+                        )
+                    })
+                }
+            }))
+            .when_some(menu, |this, menu| {
+                this.child(div().flex_none().child(menu).on_mouse_down(
+                    gpui::MouseButton::Left,
+                    |_, _, cx| {
+                        cx.stop_propagation();
+                    },
+                ))
+            })
+            .when_some(menu_handle, |this, menu_handle| {
+                this.on_mouse_down(gpui::MouseButton::Right, move |_, window, cx| {
+                    cx.stop_propagation();
+                    menu_handle.toggle(window, cx);
+                })
+            })
+            .when(!header.is_removed && !is_archiving, |this| {
+                this.child(div().flex_none().child(new_thread_button).on_mouse_down(
+                    gpui::MouseButton::Left,
+                    |_, _, cx| {
+                        cx.stop_propagation();
+                    },
+                ))
+            })
+            .tooltip(Tooltip::text(header.tooltip.clone()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate_worktree_header(&key, &project_key, window, cx);
+            }))
+            .into_any_element()
+    }
+
+    fn render_worktree_menu(
+        &self,
+        ix: usize,
+        header: &WorktreeHeader,
+        menu_handle: PopoverMenuHandle<ContextMenu>,
+        group_name: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_menu_open = menu_handle.is_deployed();
+        let sidebar = cx.weak_entity();
+        let key = header.key.clone();
+        let project_key = header.project_key.clone();
+
+        PopoverMenu::new(("worktree-menu", ix))
+            .with_handle(menu_handle)
+            .trigger(
+                IconButton::new(("worktree-menu-trigger", ix), IconName::Ellipsis)
+                    .icon_size(IconSize::Small)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                    .when(!is_menu_open, |this| this.visible_on_hover(group_name)),
+            )
+            .menu(move |window, cx| {
+                let sidebar = sidebar.clone();
+                let key = key.clone();
+                let project_key = project_key.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.entry("Archivia worktree…", None, move |window, cx| {
+                        sidebar
+                            .update(cx, |sidebar, cx| {
+                                sidebar.archive_worktree(&key, &project_key, window, cx);
+                            })
+                            .ok();
+                    })
+                }))
+            })
+            .anchor(gpui::Anchor::TopRight)
+            .into_any_element()
     }
 
     fn render_remote_project_icon(
@@ -2519,9 +4216,7 @@ impl Sidebar {
         key: &ProjectGroupKey,
         label: &SharedString,
         highlight_positions: &[usize],
-        has_running_threads: bool,
-        waiting_thread_count: usize,
-        has_notifications: bool,
+        status: StatusCounts,
         is_active: bool,
         is_focused: bool,
         has_threads: bool,
@@ -2552,21 +4247,27 @@ impl Sidebar {
             color.panel_background
         };
 
+        let shows_status = (is_collapsed || is_sticky) && status != StatusCounts::default();
+
         // The fade gradient renders as a visible patch on transparent windows,
-        // so truncate the label instead.
-        let opaque_window = cx.theme().window_background_appearance()
-            == WindowBackgroundAppearance::Opaque
+        // and would cover the status indicators, so truncate the label instead.
+        let fades_label = !shows_status
+            && cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque
             && sidebar_base_bg.a >= 1.0;
 
         let label = if highlight_positions.is_empty() {
             Label::new(label.clone())
+                .size(LabelSize::Large)
+                .weight(FontWeight::SEMIBOLD)
                 .when(!is_active, |this| this.color(Color::Muted))
-                .when(!opaque_window, |this| this.truncate())
+                .when(!fades_label, |this| this.truncate())
                 .into_any_element()
         } else {
             HighlightedLabel::new(label.clone(), highlight_positions.to_vec())
+                .size(LabelSize::Large)
+                .weight(FontWeight::SEMIBOLD)
                 .when(!is_active, |this| this.color(Color::Muted))
-                .when(!opaque_window, |this| this.truncate())
+                .when(!fades_label, |this| this.truncate())
                 .into_any_element()
         };
 
@@ -2619,44 +4320,8 @@ impl Sidebar {
                     .when_some(self.render_remote_project_icon(ix, host), |this, icon| {
                         this.child(icon)
                     })
-                    .when(is_collapsed, |this| {
-                        this.when(has_running_threads, |this| {
-                            this.child(
-                                Icon::new(IconName::LoadCircle)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted)
-                                    .with_rotate_animation(2),
-                            )
-                        })
-                        .when(waiting_thread_count > 0, |this| {
-                            let tooltip_text = if waiting_thread_count == 1 {
-                                "1 thread is waiting for confirmation".to_string()
-                            } else {
-                                format!(
-                                    "{waiting_thread_count} threads are waiting for confirmation",
-                                )
-                            };
-                            this.child(
-                                div()
-                                    .id(format!("{id_prefix}waiting-indicator-{ix}"))
-                                    .child(
-                                        Icon::new(IconName::Warning)
-                                            .size(IconSize::XSmall)
-                                            .color(Color::Warning),
-                                    )
-                                    .tooltip(Tooltip::text(tooltip_text)),
-                            )
-                        })
-                        .when(
-                            has_notifications && !has_running_threads && waiting_thread_count == 0,
-                            |this| {
-                                this.child(
-                                    Icon::new(IconName::Circle)
-                                        .size(IconSize::Small)
-                                        .color(Color::Accent),
-                                )
-                            },
-                        )
+                    .when(shows_status, |this| {
+                        this.child(render_status_indicators(id_prefix, ix, status))
                     })
                     .when(!has_filter, |this| {
                         this.child(
@@ -2670,10 +4335,10 @@ impl Sidebar {
                         )
                     }),
             )
-            .children(opaque_window.then(|| gradient_overlay()))
+            .children(fades_label.then(|| gradient_overlay()))
             .child(
                 h_flex()
-                    .children(opaque_window.then(|| gradient_overlay()))
+                    .children(fades_label.then(|| gradient_overlay()))
                     .child(
                         h_flex()
                             .gap_px()
@@ -2721,7 +4386,7 @@ impl Sidebar {
             )
             .block_mouse_except_scroll();
 
-        if !is_collapsed && !has_threads {
+        if !is_collapsed && !has_threads && !self.is_followed_by_worktree_header(ix) {
             v_flex()
                 .w_full()
                 .child(header)
@@ -3503,9 +5168,7 @@ impl Sidebar {
             key,
             label,
             highlight_positions,
-            has_running_threads,
-            waiting_thread_count,
-            has_notifications,
+            status,
             is_active,
             has_threads,
         } = self.contents.entries.get(header_idx)?
@@ -3522,9 +5185,7 @@ impl Sidebar {
             key,
             &label,
             &highlight_positions,
-            *has_running_threads,
-            *waiting_thread_count,
-            *has_notifications,
+            *status,
             *is_active,
             is_selected,
             *has_threads,
@@ -3934,6 +5595,11 @@ impl Sidebar {
                 let key = key.clone();
                 self.toggle_collapse(&key, window, cx);
             }
+            ListEntry::WorktreeHeader(header) => {
+                let key = header.key.clone();
+                let project_key = header.project_key.clone();
+                self.activate_worktree_header(&key, &project_key, window, cx);
+            }
             ListEntry::Thread(thread) => {
                 let metadata = thread.metadata.clone();
                 match &thread.workspace {
@@ -4074,7 +5740,11 @@ impl Sidebar {
             .detach_and_log_err(cx);
     }
 
-    fn show_thread_title_toast(workspace: Entity<Workspace>, message: &'static str, cx: &mut App) {
+    fn show_thread_title_toast(
+        workspace: Entity<Workspace>,
+        message: impl Into<SharedString>,
+        cx: &mut App,
+    ) {
         workspace.update(cx, |workspace, cx| {
             let toast = StatusToast::new(message, cx, |this, _cx| {
                 this.icon(
@@ -4622,6 +6292,19 @@ impl Sidebar {
                     cx.notify();
                 }
             }
+            Some(ListEntry::WorktreeHeader(header)) => {
+                if header.is_empty() {
+                    return;
+                }
+                let key = header.key.clone();
+                if !self.has_filter_query(cx) && self.is_worktree_collapsed(&key) {
+                    self.toggle_worktree_collapse(&key, cx);
+                } else if ix + 1 < self.contents.entries.len() {
+                    self.selection = Some(ix + 1);
+                    self.list_state.scroll_to_reveal_item(ix + 1);
+                    cx.notify();
+                }
+            }
             _ => {}
         }
     }
@@ -4642,19 +6325,57 @@ impl Sidebar {
                     self.update_entries(cx);
                 }
             }
+            Some(ListEntry::WorktreeHeader(header)) => {
+                if header.is_empty() {
+                    self.collapse_project_above(ix, cx);
+                    return;
+                }
+                let key = header.key.clone();
+                // A search shows rows regardless, so there is no worktree to close.
+                if self.has_filter_query(cx) {
+                    return;
+                }
+                if self.is_worktree_collapsed(&key) {
+                    self.collapse_project_above(ix, cx);
+                } else {
+                    self.toggle_worktree_collapse(&key, cx);
+                    self.select_worktree_header(&key, cx);
+                }
+            }
             Some(ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
-                for i in (0..ix).rev() {
-                    if let Some(ListEntry::ProjectHeader { key, .. }) = self.contents.entries.get(i)
-                    {
-                        let key = key.clone();
-                        self.selection = Some(i);
-                        self.set_group_expanded(&key, false, cx);
-                        self.update_entries(cx);
-                        break;
-                    }
+                let Some((key, _)) = self.selected_worktree() else {
+                    self.collapse_project_above(ix, cx);
+                    return;
+                };
+                if !self.has_filter_query(cx) {
+                    self.toggle_worktree_collapse(&key, cx);
+                    self.select_worktree_header(&key, cx);
                 }
             }
             None => {}
+        }
+    }
+
+    fn collapse_project_above(&mut self, ix: usize, cx: &mut Context<Self>) {
+        for i in (0..ix).rev() {
+            if let Some(ListEntry::ProjectHeader { key, .. }) = self.contents.entries.get(i) {
+                let key = key.clone();
+                self.selection = Some(i);
+                self.set_group_expanded(&key, false, cx);
+                self.update_entries(cx);
+                break;
+            }
+        }
+    }
+
+    fn select_worktree_header(&mut self, key: &WorktreeKey, cx: &mut Context<Self>) {
+        let position = self.contents.entries.iter().position(
+            |entry| matches!(entry, ListEntry::WorktreeHeader(header) if header.key == *key),
+        );
+        if let Some(ix) = position {
+            self.selection = Some(ix);
+            self.list_state.scroll_to_reveal_item(ix);
+            cx.notify();
         }
     }
 
@@ -4666,15 +6387,27 @@ impl Sidebar {
     ) {
         let Some(ix) = self.selection else { return };
 
+        if let Some((key, _)) = self.selected_worktree() {
+            if !self.has_filter_query(cx) {
+                self.toggle_worktree_collapse(&key, cx);
+                if self.is_worktree_collapsed(&key) {
+                    self.select_worktree_header(&key, cx);
+                }
+            }
+            return;
+        }
+
         // Find the group header for the current selection.
         let header_ix = match self.contents.entries.get(ix) {
             Some(ListEntry::ProjectHeader { .. }) => Some(ix),
-            Some(ListEntry::Thread(_) | ListEntry::Terminal(_)) => (0..ix).rev().find(|&i| {
-                matches!(
-                    self.contents.entries.get(i),
-                    Some(ListEntry::ProjectHeader { .. })
-                )
-            }),
+            Some(ListEntry::WorktreeHeader(_) | ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
+                (0..ix).rev().find(|&i| {
+                    matches!(
+                        self.contents.entries.get(i),
+                        Some(ListEntry::ProjectHeader { .. })
+                    )
+                })
+            }
             None => None,
         };
 
@@ -4699,11 +6432,24 @@ impl Sidebar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(mw) = self.multi_workspace.upgrade() {
-            mw.update(cx, |mw, _cx| {
-                mw.set_all_groups_expanded(false);
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        // A search shows rows regardless, so the worktrees are left as they are.
+        if !self.has_filter_query(cx) {
+            // Closed projects don't load their threads, so open them all to learn which worktrees
+            // have rows.
+            multi_workspace.update(cx, |multi_workspace, _cx| {
+                multi_workspace.set_all_groups_expanded(true);
             });
+            self.update_entries(cx);
+            self.collapsed_worktrees
+                .extend(self.contents.worktrees_with_rows.iter().cloned());
+            self.serialize(cx);
         }
+        multi_workspace.update(cx, |multi_workspace, _cx| {
+            multi_workspace.set_all_groups_expanded(false);
+        });
         self.update_entries(cx);
     }
 
@@ -4717,6 +6463,10 @@ impl Sidebar {
             mw.update(cx, |mw, _cx| {
                 mw.set_all_groups_expanded(true);
             });
+        }
+        if !self.has_filter_query(cx) {
+            self.collapsed_worktrees.clear();
+            self.serialize(cx);
         }
         self.update_entries(cx);
     }
@@ -4739,42 +6489,66 @@ impl Sidebar {
     }
 
     /// Find the entry to select after the entry at `current_position` is
-    /// removed: the nearest activatable entry in the same project section,
-    /// below first, then above. Only when that section has no other
-    /// activatable entry, the nearest one in the whole list.
+    /// removed: the nearest activatable entry in the same worktree section,
+    /// below first, then above. Failing that, the same is tried in the project
+    /// section, and finally in the whole list, unless the project has other rows
+    /// in collapsed worktrees: then there is no neighbor.
     fn neighboring_activatable_entry(&self, current_position: usize) -> Option<ActivatableEntry> {
         let entries = &self.contents.entries;
-        let is_header = |entry: &ListEntry| matches!(entry, ListEntry::ProjectHeader { .. });
+        let section = |is_header: fn(&ListEntry) -> bool| -> Option<(usize, usize)> {
+            let start = entries
+                .get(..current_position)?
+                .iter()
+                .rposition(is_header)
+                .map_or(0, |header| header + 1);
+            let end = entries
+                .get(current_position + 1..)?
+                .iter()
+                .position(is_header)
+                .map_or(entries.len(), |offset| current_position + 1 + offset);
+            Some((start, end))
+        };
+        let worktree_section = section(|entry| {
+            matches!(
+                entry,
+                ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_)
+            )
+        })?;
+        let project_section = section(|entry| matches!(entry, ListEntry::ProjectHeader { .. }))?;
 
-        let section_start = entries
-            .get(..current_position)?
-            .iter()
-            .rposition(is_header)
-            .map_or(0, |header| header + 1);
-        let section_end = entries
-            .get(current_position + 1..)?
-            .iter()
-            .position(is_header)
-            .map_or(entries.len(), |offset| current_position + 1 + offset);
-
-        for (start, end) in [(section_start, section_end), (0, entries.len())] {
-            let Some(before) = entries.get(start..current_position) else {
-                continue;
-            };
-            let Some(after) = entries.get(current_position + 1..end) else {
-                continue;
-            };
-
-            let Some(entry) = after
+        let nearest_in = |(start, end): (usize, usize)| -> Option<ActivatableEntry> {
+            let before = entries.get(start..current_position)?;
+            let after = entries.get(current_position + 1..end)?;
+            after
                 .iter()
                 .chain(before.iter().rev())
                 .find_map(ActivatableEntry::from_list_entry)
-            else {
-                continue;
-            };
+        };
+        if let Some(entry) = nearest_in(worktree_section).or_else(|| nearest_in(project_section)) {
             return Some(entry);
         }
-        None
+
+        // Leaving the project would be surprising while it still has rows, only hidden ones.
+        let own_header_position = worktree_section.0.checked_sub(1);
+        let (project_start, project_end) = project_section;
+        let has_collapsed_rows = entries
+            .iter()
+            .enumerate()
+            .take(project_end)
+            .skip(project_start)
+            .any(|(position, entry)| {
+                matches!(
+                    entry,
+                    ListEntry::WorktreeHeader(header)
+                        if Some(position) != own_header_position
+                            && !header.is_empty()
+                            && self.is_worktree_collapsed(&header.key)
+                )
+            });
+        if has_collapsed_rows {
+            return None;
+        }
+        nearest_in((0, entries.len()))
     }
 
     fn activate_entry(
@@ -6099,8 +7873,9 @@ impl Sidebar {
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
         threads: Vec<Arc<ThreadEntry>>,
+        worktree_grouping: Option<WorktreeGrouping>,
+        search: Option<&SearchMatches>,
         current_session_ids: &mut HashSet<acp::SessionId>,
-        current_thread_ids: &mut HashSet<agent_ui::ThreadId>,
     ) {
         fn display_time(entry: &ListEntry) -> DateTime<Utc> {
             match entry {
@@ -6109,7 +7884,18 @@ impl Sidebar {
                 }
                 ListEntry::Thread(thread) => Sidebar::thread_display_time(&thread.metadata),
                 ListEntry::Terminal(terminal) => terminal.metadata.created_at,
-                ListEntry::ProjectHeader { .. } => unreachable!(),
+                ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => {
+                    DateTime::<Utc>::MIN_UTC
+                }
+            }
+        }
+
+        fn folder_paths(entry: &ListEntry) -> &PathList {
+            match entry {
+                ListEntry::Thread(thread) => thread.metadata.folder_paths(),
+                ListEntry::Terminal(terminal) => terminal.metadata.folder_paths(),
+                ListEntry::ProjectHeader { key, .. } => key.path_list(),
+                ListEntry::WorktreeHeader(header) => &header.key.folder_paths,
             }
         }
 
@@ -6117,16 +7903,48 @@ impl Sidebar {
             .into_iter()
             .map(ListEntry::Terminal)
             .chain(threads.into_iter().map(ListEntry::Thread))
-            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)));
+            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)))
+            .collect::<Vec<_>>();
 
-        for entry in row_entries {
-            if let ListEntry::Thread(thread) = &entry {
-                if let Some(session_id) = &thread.metadata.session_id {
-                    current_session_ids.insert(session_id.clone());
-                }
-                current_thread_ids.insert(thread.metadata.thread_id);
+        for entry in &row_entries {
+            if let ListEntry::Thread(thread) = entry
+                && let Some(session_id) = &thread.metadata.session_id
+            {
+                current_session_ids.insert(session_id.clone());
             }
-            entries.push(entry);
+        }
+
+        let Some(grouping) = worktree_grouping else {
+            entries.extend(row_entries);
+            return;
+        };
+        let groups = group_by_worktree(
+            row_entries,
+            &grouping.known_worktrees,
+            grouping.project_key.path_list(),
+            folder_paths,
+            display_time,
+        );
+        for mut group in groups {
+            let mut header = grouping.header(&group);
+            let show_rows = match search {
+                Some(search) => {
+                    let header_matched = header.highlight_matches(search.query);
+                    if !header_matched && !search.project_matched {
+                        group.rows.retain(|row| search.matches_row(row));
+                        if group.rows.is_empty() {
+                            continue;
+                        }
+                        header.entry_count = group.rows.len();
+                    }
+                    true
+                }
+                None => !grouping.collapsed_worktrees.contains(&header.key),
+            };
+            entries.push(ListEntry::WorktreeHeader(header));
+            if show_rows {
+                entries.extend(group.rows);
+            }
         }
     }
 
@@ -6167,6 +7985,7 @@ impl Sidebar {
                     current_header_key = Some(key.clone());
                     None
                 }
+                ListEntry::WorktreeHeader(_) => None,
                 ListEntry::Thread(thread) => {
                     if thread.draft == Some(DraftKind::Empty) {
                         return None;
@@ -6573,10 +8392,15 @@ impl Sidebar {
             format_history_entry_timestamp(Self::thread_display_time(&thread.metadata)).into()
         };
 
-        let worktrees = apply_worktree_label_mode(
-            thread.worktrees.clone(),
-            cx.flag_value::<AgentThreadWorktreeLabelFlag>(),
-        );
+        let is_under_worktree_header = self.is_under_worktree_header(ix);
+        let worktrees = if is_under_worktree_header {
+            Vec::new()
+        } else {
+            apply_worktree_label_mode(
+                thread.worktrees.clone(),
+                cx.flag_value::<AgentThreadWorktreeLabelFlag>(),
+            )
+        };
 
         let (icon, icon_svg) = if is_draft {
             (IconName::Circle, None)
@@ -6591,6 +8415,9 @@ impl Sidebar {
 
         let thread_item = ThreadItem::new(id, title.clone())
             .base_bg(sidebar_bg)
+            .when(is_under_worktree_header, |this| {
+                this.indent(WORKTREE_ROW_INDENT)
+            })
             .icon(icon)
             .when(is_draft, |this| {
                 this.icon_color(Color::Custom(cx.theme().colors().icon_muted.opacity(0.2)))
@@ -6901,10 +8728,15 @@ impl Sidebar {
         let metadata = terminal.metadata.clone();
         let workspace = terminal.workspace.clone();
         let focus_handle = self.focus_handle.clone();
-        let worktrees = apply_worktree_label_mode(
-            terminal.worktrees.clone(),
-            cx.flag_value::<AgentThreadWorktreeLabelFlag>(),
-        );
+        let is_under_worktree_header = self.is_under_worktree_header(ix);
+        let worktrees = if is_under_worktree_header {
+            Vec::new()
+        } else {
+            apply_worktree_label_mode(
+                terminal.worktrees.clone(),
+                cx.flag_value::<AgentThreadWorktreeLabelFlag>(),
+            )
+        };
         let is_renaming =
             self.rename_target == Some(RenameTarget::Terminal(terminal.metadata.terminal_id));
         let rename_title_editor = is_renaming.then(|| self.render_rename_title_editor(cx));
@@ -6918,6 +8750,9 @@ impl Sidebar {
 
         let terminal_item = ThreadItem::new(id, title)
             .base_bg(sidebar_bg)
+            .when(is_under_worktree_header, |this| {
+                this.indent(WORKTREE_ROW_INDENT)
+            })
             .icon(IconName::Terminal)
             .when_some(icon_char, |this, icon_char| this.icon_char(icon_char))
             .worktrees(worktrees)
@@ -7069,7 +8904,9 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(key) = self.selected_group_key() {
+        if let Some((key, project_key)) = self.selected_worktree() {
+            self.create_entry_in_worktree(&key, &project_key, window, cx);
+        } else if let Some(key) = self.selected_group_key() {
             self.set_group_expanded(&key, true, cx);
             self.selection = None;
             if let Some(workspace) = self.workspace_for_group(&key, cx) {
@@ -7393,11 +9230,29 @@ impl Sidebar {
         });
     }
 
+    /// The worktree of the selected row, if its project lists worktrees.
+    fn selected_worktree(&self) -> Option<(WorktreeKey, ProjectGroupKey)> {
+        let ix = self.selection?;
+        self.contents
+            .entries
+            .get(..=ix)?
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader { .. } => Some(None),
+                ListEntry::WorktreeHeader(header) => {
+                    Some(Some((header.key.clone(), header.project_key.clone())))
+                }
+                ListEntry::Thread(_) | ListEntry::Terminal(_) => None,
+            })
+            .flatten()
+    }
+
     fn selected_group_key(&self) -> Option<ProjectGroupKey> {
         let ix = self.selection?;
         match self.contents.entries.get(ix) {
             Some(ListEntry::ProjectHeader { key, .. }) => Some(key.clone()),
-            Some(ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
+            Some(ListEntry::WorktreeHeader(_) | ListEntry::Thread(_) | ListEntry::Terminal(_)) => {
                 (0..ix)
                     .rev()
                     .find_map(|i| match self.contents.entries.get(i) {
@@ -7455,6 +9310,12 @@ impl Sidebar {
 
     fn active_project_header_position(&self, cx: &App) -> Option<usize> {
         let active_key = self.active_project_group_key(cx)?;
+        let active_key = self
+            .contents
+            .removed_worktrees
+            .get(&active_key)
+            .cloned()
+            .unwrap_or(active_key);
         self.contents
             .project_header_indices
             .iter()
@@ -7589,7 +9450,7 @@ impl Sidebar {
                 let workspace = terminal.workspace.clone();
                 self.activate_terminal_entry(metadata, workspace, true, window, cx);
             }
-            ListEntry::ProjectHeader { .. } => {}
+            ListEntry::ProjectHeader { .. } | ListEntry::WorktreeHeader(_) => {}
         }
     }
 
@@ -8265,6 +10126,22 @@ impl WorkspaceSidebar for Sidebar {
     }
 
     fn serialized_state(&self, _cx: &App) -> Option<String> {
+        // Sorted so that equal states serialize equally.
+        let mut collapsed_worktrees = self
+            .collapsed_worktrees
+            .iter()
+            .map(|key| SerializedWorktreeKey {
+                host: key.host.clone(),
+                folder_paths: key.folder_paths.serialize(),
+            })
+            .collect::<Vec<_>>();
+        collapsed_worktrees.sort_by_cached_key(|key| serde_json::to_string(key).ok());
+        let mut notified_threads = self
+            .notified_threads_to_save()
+            .into_iter()
+            .collect::<Vec<_>>();
+        notified_threads.sort_by_cached_key(|thread_id| thread_id.to_key_string());
+
         let serialized = SerializedSidebar {
             width: self.width_set_by_user.then(|| f32::from(self.width)),
             width_set_by_user: self.width_set_by_user,
@@ -8272,6 +10149,8 @@ impl WorkspaceSidebar for Sidebar {
                 SidebarView::ThreadList => SerializedSidebarView::ThreadList,
                 SidebarView::Archive(_) => SerializedSidebarView::History,
             },
+            collapsed_worktrees,
+            notified_threads,
         };
         serde_json::to_string(&serialized).ok()
     }
@@ -8296,6 +10175,19 @@ impl WorkspaceSidebar for Sidebar {
                     this.show_archive(window, cx);
                 });
             }
+            self.collapsed_worktrees
+                .extend(
+                    serialized
+                        .collapsed_worktrees
+                        .into_iter()
+                        .map(|key| WorktreeKey {
+                            host: key.host,
+                            folder_paths: PathList::deserialize(&key.folder_paths),
+                        }),
+                );
+            self.restored_notified_threads
+                .extend(serialized.notified_threads);
+            self.schedule_update_entries(false, cx);
         }
         cx.notify();
     }
@@ -8451,6 +10343,15 @@ impl Render for Sidebar {
             })
             .child(self.render_sidebar_bottom_bar(cx))
     }
+}
+
+/// A turn can end straight from a confirmation request, without being seen running again.
+fn has_just_finished(previous: Option<AgentThreadStatus>, current: AgentThreadStatus) -> bool {
+    current == AgentThreadStatus::Completed
+        && matches!(
+            previous,
+            Some(AgentThreadStatus::Running | AgentThreadStatus::WaitingForConfirmation)
+        )
 }
 
 fn all_thread_infos_for_workspace(

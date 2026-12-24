@@ -54,7 +54,8 @@ pub struct RootPlan {
     /// loaded in any open workspace.
     pub remote_connection: Option<RemoteConnectionOptions>,
     /// The creation time of the worktree's git metadata directory that was
-    /// recorded when Zed created the worktree. [`remove_root`] re-stats the
+    /// recorded when Zed created the worktree, or read when the user asked to
+    /// archive it. [`remove_root`] re-stats the
     /// directory and refuses to delete anything if the time has changed,
     /// which means the worktree was recreated outside Zed.
     pub recorded_created_at: SystemTime,
@@ -113,6 +114,69 @@ pub fn build_root_plan(
     path: &Path,
     remote_connection: Option<&RemoteConnectionOptions>,
     workspaces: &[Entity<Workspace>],
+    cx: &App,
+) -> Option<RootPlan> {
+    build_root_plan_with(
+        path,
+        remote_connection,
+        workspaces,
+        |main_repo_path, path_style| {
+            // Only archive worktrees that live inside the Zed-managed worktrees
+            // directory (configured via `git.worktree_directory`). Worktrees the
+            // user created outside that directory should be left untouched.
+            let worktrees_base = worktrees_base_for_repo(main_repo_path, path_style, cx)?;
+            if !path.starts_with(&worktrees_base) {
+                return None;
+            }
+
+            // Only archive worktrees that Zed explicitly created. The directory
+            // check above constrains paths, but the database record is what
+            // distinguishes a Zed-created worktree from one the user manually
+            // created under the same directory layout. The recorded creation time
+            // is re-verified against the filesystem in [`remove_root`] before
+            // anything is deleted.
+            git_ui_core::created_worktrees::recorded_created_at(path, remote_connection, cx)
+        },
+        cx,
+    )
+}
+
+/// Like [`build_root_plan`], for a worktree the user explicitly asked to
+/// archive: it may live anywhere and may have been created outside Zed.
+///
+/// The creation time is read now, so that [`remove_root`] still refuses to
+/// delete a worktree that gets recreated in the meantime.
+pub async fn build_requested_root_plan(
+    path: &Path,
+    remote_connection: Option<&RemoteConnectionOptions>,
+    workspaces: &[Entity<Workspace>],
+    cx: &mut AsyncApp,
+) -> Result<RootPlan> {
+    let mut plan = cx
+        .update(|cx| {
+            build_root_plan_with(
+                path,
+                remote_connection,
+                workspaces,
+                |_, _| Some(SystemTime::UNIX_EPOCH),
+                cx,
+            )
+        })
+        .with_context(|| format!("{} is not a linked worktree", path.display()))?;
+    plan.recorded_created_at = plan
+        .worktree_repo
+        .update(cx, |repo, _cx| repo.worktree_created_at(path.to_path_buf()))
+        .await
+        .map_err(|_| anyhow!("worktree creation time check was canceled"))??
+        .with_context(|| format!("{} no longer exists", path.display()))?;
+    Ok(plan)
+}
+
+fn build_root_plan_with(
+    path: &Path,
+    remote_connection: Option<&RemoteConnectionOptions>,
+    workspaces: &[Entity<Workspace>],
+    expected_created_at: impl FnOnce(&Path, PathStyle) -> Option<SystemTime>,
     cx: &App,
 ) -> Option<RootPlan> {
     let path = path.to_path_buf();
@@ -174,22 +238,7 @@ pub fn build_root_plan(
     let (linked_snapshot, repo) = linked_repo?;
     let main_repo_path = linked_snapshot.main_worktree_abs_path()?.to_path_buf();
 
-    // Only archive worktrees that live inside the Zed-managed worktrees
-    // directory (configured via `git.worktree_directory`). Worktrees the
-    // user created outside that directory should be left untouched.
-    let worktrees_base = worktrees_base_for_repo(&main_repo_path, linked_snapshot.path_style, cx)?;
-    if !path.starts_with(&worktrees_base) {
-        return None;
-    }
-
-    // Only archive worktrees that Zed explicitly created. The directory
-    // check above constrains paths, but the database record is what
-    // distinguishes a Zed-created worktree from one the user manually
-    // created under the same directory layout. The recorded creation time
-    // is re-verified against the filesystem in [`remove_root`] before
-    // anything is deleted.
-    let recorded_created_at =
-        git_ui_core::created_worktrees::recorded_created_at(&path, remote_connection, cx)?;
+    let recorded_created_at = expected_created_at(&main_repo_path, linked_snapshot.path_style)?;
 
     let branch_name = linked_snapshot
         .branch

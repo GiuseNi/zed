@@ -69,6 +69,7 @@ pub struct ThreadItem {
     on_hover: Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>,
     action_slot: Option<AnyElement>,
     base_bg: Option<Hsla>,
+    indent: Option<Rems>,
 }
 
 impl ThreadItem {
@@ -103,6 +104,7 @@ impl ThreadItem {
             on_hover: Box::new(|_, _, _| {}),
             action_slot: None,
             base_bg: None,
+            indent: None,
         }
     }
 
@@ -243,6 +245,12 @@ impl ThreadItem {
 
     pub fn base_bg(mut self, color: Hsla) -> Self {
         self.base_bg = Some(color);
+        self
+    }
+
+    /// Moves the content right, while the background keeps filling the row.
+    pub fn indent(mut self, indent: Rems) -> Self {
+        self.indent = Some(indent);
         self
     }
 }
@@ -445,6 +453,7 @@ impl RenderOnce for ThreadItem {
             .w_full()
             .py_1()
             .px_1p5()
+            .when_some(self.indent, |this, indent| this.pl(indent))
             .when(self.selected, |s| s.bg(color.ghost_element_selected))
             .border_1()
             .border_r_2()
