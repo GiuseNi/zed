@@ -471,7 +471,10 @@ impl WorktreeHeader {
     /// Highlights what matches the query in the label and in the branches, and tells whether the
     /// label, a folder name or a branch matches.
     fn highlight_matches(&mut self, query: &str) -> bool {
-        let label_positions = fuzzy_match_positions(query, &self.label);
+        // The main folder has a fixed label, which short queries would match in every project.
+        let label_positions = (self.key.folder_paths != *self.project_key.path_list())
+            .then(|| fuzzy_match_positions(query, &self.label))
+            .flatten();
         let folder_matched = self
             .key
             .folder_paths
@@ -2644,13 +2647,11 @@ impl Sidebar {
                                 .is_some_and(|active| active == entry.workspace())
                     });
 
-                    if thread.status == AgentThreadStatus::Completed
-                        && !is_active_thread
-                        && session_id
-                            .as_ref()
-                            .and_then(|sid| old_statuses.get(sid))
-                            .is_some_and(|(s, _)| *s == AgentThreadStatus::Running)
-                    {
+                    let old_status = session_id
+                        .as_ref()
+                        .and_then(|session_id| old_statuses.get(session_id))
+                        .map(|(status, _)| *status);
+                    if !is_active_thread && has_just_finished(old_status, thread.status) {
                         notified_threads.insert(thread.metadata.thread_id);
                     }
 
@@ -2686,9 +2687,7 @@ impl Sidebar {
                     if let Some(thread_id) = thread_id {
                         let old_status = old_statuses.get(&info.session_id).map(|(s, _)| *s);
                         new_live_statuses.insert(info.session_id.clone(), (info.status, thread_id));
-                        if info.status == AgentThreadStatus::Completed
-                            && old_status == Some(AgentThreadStatus::Running)
-                        {
+                        if has_just_finished(old_status, info.status) {
                             notified_threads.insert(thread_id);
                         }
                     }
@@ -3351,7 +3350,7 @@ impl Sidebar {
             .when(is_collapsed, |this| {
                 this.child(
                     div().flex_none().child(
-                        Label::new(header.entry_count.to_string())
+                        Label::new(format!("({})", header.entry_count))
                             .size(LabelSize::Small)
                             .color(Color::Placeholder),
                     ),
@@ -9524,6 +9523,15 @@ impl Render for Sidebar {
             })
             .child(self.render_sidebar_bottom_bar(cx))
     }
+}
+
+/// A turn can end straight from a confirmation request, without being seen running again.
+fn has_just_finished(previous: Option<AgentThreadStatus>, current: AgentThreadStatus) -> bool {
+    current == AgentThreadStatus::Completed
+        && matches!(
+            previous,
+            Some(AgentThreadStatus::Running | AgentThreadStatus::WaitingForConfirmation)
+        )
 }
 
 fn all_thread_infos_for_workspace(

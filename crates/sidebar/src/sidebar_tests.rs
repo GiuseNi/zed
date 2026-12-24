@@ -19802,7 +19802,7 @@ async fn test_new_thread_in_group_uses_selected_worktree(cx: &mut TestAppContext
     test.sidebar.update(cx, |sidebar, _| {
         sidebar.selection = sidebar.contents.entries.iter().position(|entry| {
             matches!(entry, ListEntry::Thread(thread)
-                if thread.metadata.display_title().to_string() == "Alfa")
+                if thread.metadata.display_title().as_ref() == "Alfa")
         });
         assert!(sidebar.selection.is_some(), "Alfa should have a row");
     });
@@ -20347,4 +20347,127 @@ async fn test_keyboard_toggle_fold_closes_only_the_worktree(cx: &mut TestAppCont
             WORKTREE_TEST_ROWS.to_vec()
         );
     }
+}
+
+fn count_serialize_requests(
+    sidebar: &Entity<Sidebar>,
+    cx: &mut gpui::VisualTestContext,
+) -> std::rc::Rc<std::cell::Cell<usize>> {
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    cx.update(|_, cx| {
+        let count = count.clone();
+        cx.subscribe(
+            sidebar,
+            move |_, event: &workspace::SidebarEvent, _| match event {
+                workspace::SidebarEvent::SerializeNeeded => count.set(count.get() + 1),
+            },
+        )
+        .detach();
+    });
+    count
+}
+
+fn saved_finished_threads(
+    sidebar: &Entity<Sidebar>,
+    cx: &mut gpui::VisualTestContext,
+) -> Vec<ThreadId> {
+    serde_json::from_str::<SerializedSidebar>(&serialized_test_state(sidebar, cx))
+        .expect("the state should deserialize")
+        .notified_threads
+}
+
+#[gpui::test]
+async fn test_dot_changes_are_saved(cx: &mut TestAppContext) {
+    let project_a = init_test_project_with_agent_panel("/project-a", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let (sidebar, panel_a) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let connection = StubAgentConnection::new();
+    let session_id = start_running_test_thread(&panel_a, &project_a, &connection, cx).await;
+    let thread_id = test_thread_metadata(&session_id.0, cx).thread_id;
+    let fs = cx.update(|_, cx| <dyn fs::Fs>::global(cx));
+    let project_b = project::Project::test(fs, [], cx).await;
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(project_b, window, cx);
+    });
+    cx.run_until_parked();
+    let serialize_requests = count_serialize_requests(&sidebar, cx);
+
+    connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+
+    assert!(serialize_requests.get() > 0);
+    assert_eq!(saved_finished_threads(&sidebar, cx), vec![thread_id]);
+
+    serialize_requests.set(0);
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+
+    assert_eq!(serialize_requests.get(), 0);
+
+    let state = serialized_test_state(&sidebar, cx);
+    let restored = restore_test_sidebar(&sidebar, &state, cx);
+    restored.read_with(cx, |sidebar, cx| {
+        assert!(sidebar.has_notifications(cx));
+    });
+    let serialize_requests = count_serialize_requests(&restored, cx);
+
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(workspace_a.clone(), None, window, cx);
+    });
+    cx.run_until_parked();
+
+    restored.read_with(cx, |sidebar, cx| {
+        assert!(!sidebar.has_notifications(cx));
+    });
+    assert!(serialize_requests.get() > 0);
+    assert_eq!(
+        saved_finished_threads(&restored, cx),
+        Vec::<ThreadId>::new()
+    );
+}
+
+#[gpui::test]
+async fn test_waiting_thread_that_completes_gets_indicator(cx: &mut TestAppContext) {
+    let project_a = init_test_project_with_agent_panel("/project-a", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let (sidebar, panel_a) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let connection = StubAgentConnection::new();
+    let session_id = start_running_test_thread(&panel_a, &project_a, &connection, cx).await;
+    let thread = cx
+        .update(|_, cx| panel_a.read(cx).active_agent_thread(cx))
+        .expect("the panel should have a thread");
+    let fs = cx.update(|_, cx| <dyn fs::Fs>::global(cx));
+    let project_b = project::Project::test(fs, [], cx).await;
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(project_b, window, cx);
+    });
+    cx.run_until_parked();
+    request_test_tool_authorization(&thread, "tool-call", "allow", cx);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [project-a]", "  Hello * (waiting)"]
+    );
+
+    // Cancelling answers the request and ends the turn in one step.
+    connection.end_turn(session_id, acp_v1::StopReason::Cancelled);
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [project-a]", "  Hello * (!)"]
+    );
+}
+
+#[gpui::test]
+async fn test_search_ignores_main_folder_label(cx: &mut TestAppContext) {
+    let (_fs, sidebar, cx) = init_worktree_sidebar_test(cx).await;
+    save_worktree_test_threads(cx);
+    cx.run_until_parked();
+
+    type_in_search(&sidebar, "princ", cx);
+
+    assert_eq!(worktree_rows_as_strings(&sidebar, cx), Vec::<String>::new());
 }
