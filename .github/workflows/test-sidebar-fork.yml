@@ -2,7 +2,7 @@
 name: test-sidebar-fork
 on:
   push:
-    branches: [thread-per-worktree]
+    branches: [thread-per-worktree, build-unica]
 
 permissions:
   contents: read
