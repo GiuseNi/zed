@@ -2503,6 +2503,7 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
                 tooltip: path.to_string().into(),
                 entry_count,
                 status: StatusCounts::default(),
+                is_removed: false,
             })
         };
 
