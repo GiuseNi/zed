@@ -1,4 +1,5 @@
 use fs::{FakeFs, Fs, RemoveOptions};
+use git::repository::CreateWorktreeTarget;
 use gpui::{BackgroundExecutor, TestAppContext};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -163,4 +164,58 @@ async fn test_archive_checkpoints(executor: BackgroundExecutor) {
             (Path::new(path!("/foo/b")).into(), b"ipsum".into())
         ]
     );
+}
+
+#[gpui::test]
+async fn test_archive_checkpoint_outlives_its_worktree(executor: BackgroundExecutor) {
+    let fs = FakeFs::new(executor);
+    fs.insert_tree(path!("/project"), json!({ ".git": {}, "main": "main" }))
+        .await;
+    let open_repository = |dot_git: &str| {
+        fs.open_repo(Path::new(dot_git), Some("git".as_ref()))
+            .unwrap()
+    };
+    let main_repository = open_repository(path!("/project/.git"));
+    let worktree_path = PathBuf::from(path!("/wt/alfa"));
+    let file_path = worktree_path.join("a");
+
+    main_repository
+        .create_worktree(
+            CreateWorktreeTarget::NewBranch {
+                branch_name: "feature".to_string(),
+                base_sha: Some("abc".to_string()),
+            },
+            worktree_path.clone(),
+        )
+        .await
+        .unwrap();
+    fs.write(&file_path, b"lorem").await.unwrap();
+    let (staged_sha, unstaged_sha) = open_repository(path!("/wt/alfa/.git"))
+        .create_archive_checkpoint()
+        .await
+        .unwrap();
+
+    main_repository
+        .remove_worktree(worktree_path.clone(), true)
+        .await
+        .unwrap();
+    assert!(!fs.is_dir(&worktree_path).await);
+    // Detached, so its metadata directory is named differently than before.
+    main_repository
+        .create_worktree(
+            CreateWorktreeTarget::Detached {
+                base_sha: Some("abc".to_string()),
+            },
+            worktree_path.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!fs.is_file(&file_path).await);
+
+    open_repository(path!("/wt/alfa/.git"))
+        .restore_archive_checkpoint(staged_sha, unstaged_sha)
+        .await
+        .unwrap();
+    assert_eq!(fs.load(&file_path).await.unwrap(), "lorem");
+    open_repository(path!("/wt/alfa/.git"));
 }

@@ -20781,7 +20781,7 @@ async fn test_archive_worktree_and_restore_it(cx: &mut TestAppContext) {
     for _ in 0..4 {
         cx.run_until_parked();
     }
-    assert!(fs.is_dir(Path::new("/wt/alfa")).await);
+    assert!(fs.is_file(Path::new("/wt/alfa/.gitignore")).await);
     assert!(!test_thread_metadata("Alfa", cx).archived);
 }
 
