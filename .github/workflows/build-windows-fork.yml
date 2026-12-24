@@ -3,7 +3,7 @@
 name: build-windows-fork
 on:
   push:
-    branches: [comando-compresso, build-unica]
+    branches: [comando-compresso, build-unica, thread-per-worktree]
 
 jobs:
   build:
