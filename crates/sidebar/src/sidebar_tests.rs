@@ -295,10 +295,7 @@ async fn test_workspace_menu_uses_bare_repository_worktree_name(cx: &mut TestApp
     assert_eq!(labels[0].secondary_name, None);
 }
 
-#[gpui::test]
-async fn test_delta_checkout_subfolders_are_named_after_their_checkout(cx: &mut TestAppContext) {
-    init_test(cx);
-    let fs = FakeFs::new(cx.executor());
+async fn insert_delta_checkouts(fs: &FakeFs) {
     fs.insert_tree(
         util::path!("/repo"),
         serde_json::json!({
@@ -365,6 +362,13 @@ async fn test_delta_checkout_subfolders_are_named_after_their_checkout(cx: &mut 
         }),
     )
     .await;
+}
+
+#[gpui::test]
+async fn test_delta_checkout_subfolders_are_named_after_their_checkout(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    insert_delta_checkouts(&fs).await;
     cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
     for (name, folder_name, minute) in [("a", "a", 2), ("b", "review-b", 1)] {
         save_thread_metadata_with_main_paths(
@@ -453,6 +457,47 @@ async fn test_delta_checkout_subfolders_are_named_after_their_checkout(cx: &mut 
     assert_eq!(
         visible_entries_as_strings(&sidebar, cx),
         vec!["v [repo]", "  Thread a {a}", "  Thread b {b/repo}"]
+    );
+}
+
+#[gpui::test]
+async fn test_empty_delta_checkouts_are_named_after_their_checkout(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    insert_delta_checkouts(&fs).await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let project_a = project::Project::test(
+        fs.clone(),
+        [Path::new(util::path!("/repo/.delta/worktrees/a/repo/src"))],
+        cx,
+    )
+    .await;
+    let project_b = project::Project::test(
+        fs.clone(),
+        [Path::new(util::path!(
+            "/repo/.delta/worktrees/review-b/repo/src"
+        ))],
+        cx,
+    )
+    .await;
+    for project in [&project_a, &project_b] {
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+    }
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(project_b, window, cx)
+    });
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        worktree_header_labels(&sidebar, cx),
+        vec!["Cartella principale", "a", "b/repo"]
     );
 }
 
@@ -19060,4 +19105,67 @@ async fn test_worktree_added_and_removed_updates_list(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     assert!(!worktree_rows_as_strings(&sidebar, cx).contains(&gamma_row));
+}
+
+fn worktree_header_labels(
+    sidebar: &Entity<Sidebar>,
+    cx: &mut gpui::VisualTestContext,
+) -> Vec<String> {
+    sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::WorktreeHeader(header) => Some(header.label.to_string()),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+async fn test_bare_main_folder_is_not_listed_as_worktree(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/project/.bare",
+        serde_json::json!({
+            "worktrees": {
+                "alfa": {
+                    "commondir": "../..",
+                    "HEAD": "ref: refs/heads/alfa",
+                    "gitdir": "/wt/alfa/.git",
+                },
+                "beta": {
+                    "commondir": "../..",
+                    "HEAD": "ref: refs/heads/beta",
+                    "gitdir": "/wt/beta/.git",
+                },
+            },
+        }),
+    )
+    .await;
+    for name in ["alfa", "beta"] {
+        fs.insert_tree(
+            format!("/wt/{name}"),
+            serde_json::json!({
+                ".git": format!("gitdir: /project/.bare/worktrees/{name}"),
+            }),
+        )
+        .await;
+    }
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let project = project::Project::test(fs.clone(), ["/wt/alfa".as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+
+    assert_eq!(worktree_header_labels(&sidebar, cx), vec!["alfa", "beta"]);
 }

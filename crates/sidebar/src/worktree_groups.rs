@@ -5,7 +5,7 @@ use itertools::Itertools as _;
 use remote::RemoteConnectionOptions;
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use ui::AgentThreadStatus;
 use util::path_list::PathList;
 
@@ -49,21 +49,49 @@ pub(crate) struct WorktreeRows<T> {
     pub(crate) rows: Vec<T>,
 }
 
+/// `git worktree list` prints no `HEAD` for a bare entry and the parser drops it, so a bare
+/// repository shows only as a folder that its linked worktrees don't list.
+///
+/// `linked_repositories` pairs the folder each open linked worktree belongs to with what it lists.
+pub(crate) fn bare_main_paths<'a>(
+    linked_repositories: impl IntoIterator<Item = (&'a Path, &'a [Worktree])>,
+    work_directories: &HashSet<&Path>,
+) -> Vec<PathBuf> {
+    linked_repositories
+        .into_iter()
+        .filter(|(main_path, worktrees)| {
+            !work_directories.contains(main_path)
+                && !worktrees.iter().any(|worktree| worktree.path == *main_path)
+        })
+        .map(|(main_path, _)| main_path.to_path_buf())
+        .collect()
+}
+
 pub(crate) fn known_worktrees(
     main_paths: &PathList,
     open_folder_paths: &[PathList],
     linked_worktrees: &[Worktree],
     reported_worktrees: &[Worktree],
+    bare_main_paths: &[PathBuf],
 ) -> Vec<PathList> {
     let bare_paths = reported_worktrees
         .iter()
         .filter(|worktree| worktree.is_bare)
         .map(|worktree| worktree.path.as_path())
+        .chain(bare_main_paths.iter().map(PathBuf::as_path))
         .collect::<HashSet<&Path>>();
     let linked_folder_paths = linked_worktrees
         .iter()
         .map(|worktree| PathList::new(std::slice::from_ref(&worktree.path)));
-    std::iter::once(main_paths.clone())
+    // A project holding a repository and its own worktree repeats the main path, which names no
+    // checkout of its own.
+    let main_worktree = main_paths
+        .paths()
+        .iter()
+        .all_unique()
+        .then(|| main_paths.clone());
+    main_worktree
+        .into_iter()
         .chain(open_folder_paths.iter().cloned())
         .chain(linked_folder_paths)
         .filter(|folder_paths| {
@@ -281,19 +309,68 @@ mod tests {
                 &[paths("/project"), paths("/bare")],
                 &linked_worktrees,
                 &linked_worktrees,
+                &[],
             ),
             vec![paths("/project"), paths("/wt/alfa")]
         );
 
-        // A bare main folder is only reported by repositories of the other worktrees.
+        // `is_bare` applies to the main folder too.
         assert_eq!(
             known_worktrees(
                 &paths("/project"),
                 &[paths("/wt/alfa"), PathList::new(&["/project", "/other"])],
                 &[worktree("/wt/beta", false)],
                 &[worktree("/project", true), worktree("/wt/beta", false)],
+                &[],
             ),
             vec![paths("/wt/alfa"), paths("/wt/beta")]
+        );
+    }
+
+    #[test]
+    fn bare_main_folder_is_detected_by_its_absence() {
+        let normal = [worktree("/project", false), worktree("/wt/beta", false)];
+        let bare = [worktree("/wt/beta", false)];
+        let lone: [Worktree; 0] = [];
+        let work_directories = HashSet::from([Path::new("/wt/alfa"), Path::new("/open")]);
+        let absent = bare_main_paths(
+            [
+                (Path::new("/project"), normal.as_slice()),
+                (Path::new("/open"), bare.as_slice()),
+                (Path::new("/zed.git"), bare.as_slice()),
+                (Path::new("/dotbare"), lone.as_slice()),
+            ],
+            &work_directories,
+        );
+        assert_eq!(
+            absent,
+            vec![PathBuf::from("/zed.git"), PathBuf::from("/dotbare")]
+        );
+
+        assert_eq!(
+            known_worktrees(
+                &paths("/zed.git"),
+                &[paths("/wt/alfa")],
+                &bare,
+                &bare,
+                &absent,
+            ),
+            vec![paths("/wt/alfa"), paths("/wt/beta")]
+        );
+    }
+
+    #[test]
+    fn repeated_main_path_is_not_a_worktree() {
+        let open = PathList::new(&["/project", "/wt/a"]);
+        assert_eq!(
+            known_worktrees(
+                &PathList::new(&["/project", "/project"]),
+                std::slice::from_ref(&open),
+                &[],
+                &[],
+                &[],
+            ),
+            vec![open]
         );
     }
 
