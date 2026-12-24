@@ -4343,13 +4343,17 @@ impl Sidebar {
                         h_flex()
                             .gap_px()
                             .pr_1p5()
-                            .child(self.render_new_thread_button(
-                                ix,
-                                id_prefix,
-                                key,
-                                &group_name,
-                                cx,
-                            ))
+                            .child(
+                                div()
+                                    .debug_selector(|| "project-header-new-thread".into())
+                                    .child(self.render_new_thread_button(
+                                        ix,
+                                        id_prefix,
+                                        key,
+                                        &group_name,
+                                        cx,
+                                    )),
+                            )
                             .child(self.render_project_header_ellipsis_menu(
                                 ix,
                                 id_prefix,

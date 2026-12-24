@@ -1693,14 +1693,14 @@ async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
                 hover
             );
         }
-        for selector in ["ICON-Plus", "ICON-Ellipsis"] {
+        for selector in ["project-header-new-thread", "ICON-Ellipsis"] {
             assert_sidebar_action_hover(selector, row_bounds, cx);
         }
         if query.is_empty() {
             let thread_bounds = sidebar.read_with(cx, |sidebar, _| {
                 sidebar
                     .list_state
-                    .bounds_for_item(1)
+                    .bounds_for_item(2)
                     .expect("rendered thread")
             });
             for selector in ["ICON-Pencil", "ICON-Archive"] {
@@ -3393,7 +3393,8 @@ async fn test_keyboard_collapse_from_child_selects_parent(cx: &mut TestAppContex
     focus_sidebar(&sidebar, cx);
     cx.dispatch_action(SelectNext);
     cx.dispatch_action(SelectNext);
-    assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(1));
+    cx.dispatch_action(SelectNext);
+    assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(2));
 
     assert_eq!(
         visible_entries_as_strings(&sidebar, cx),
@@ -3404,7 +3405,17 @@ async fn test_keyboard_collapse_from_child_selects_parent(cx: &mut TestAppContex
         ]
     );
 
-    // Pressing left on a child collapses the parent group and selects it
+    // Pressing left on a child collapses its worktree and selects it
+    cx.dispatch_action(SelectParent);
+    cx.run_until_parked();
+
+    assert_eq!(sidebar.read_with(cx, |s, _| s.selection), Some(1));
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]"]
+    );
+
+    // Pressing left again collapses the project and selects it
     cx.dispatch_action(SelectParent);
     cx.run_until_parked();
 
@@ -20661,6 +20672,7 @@ async fn test_removed_worktrees_are_listed_under_their_project(cx: &mut TestAppC
         "    Altro",
         "  - alfa | alfa | 0",
         "v [estraneo]",
+        "  v Cartella principale | ? | 1",
         "    Estraneo",
     ];
     assert_eq!(worktree_rows_as_strings(&sidebar, cx), expected);
